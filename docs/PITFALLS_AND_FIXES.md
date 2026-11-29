@@ -303,6 +303,38 @@ Every guardrail in `diffquorum` came from a real failure mode hit while running 
 
 - **What broke**: Adding a host-level cross-project proxy coordinator (`00-<host>-dispatcher`) on a secondary workstation hosting two or more unrelated business domains introduced an extra relay hop, blended incompatible domain contexts, and caused relayed summaries to leak stale or retired topics from unrelated lines.
 - **Root-cause fix (Direct Per-Domain Project-Lead Topology + Peer Equality + Release-Only Safety Gate)**:
-  - Reserve global coordination strictly for the top-level hub; on non-hub multi-project hosts, retire cross-domain proxy dispatchers (preserving their historical directories with zero deletion) and connect the hub and operator **directly** to each independent domain's dedicated lead seat.
-  - Keep daily engineering, research, and experimentation 100% peer-to-peer autonomous (coordinators synchronize state and prevent collisions rather than acting as administrative approval layers), reserving per-domain lead safety gates strictly for production releases, main-branch merges, and external publications.
+  - Reserve global coordination strictly for the top-level hub; on non-hub multi-project hosts, retire cross-domain proxy dispatchers (preserving their historical directories with zero deletion) and connect the hub and operator **directly** to each independent domain's dedicated lead seat (`diffquorum topology-check`).
+  - Keep daily engineering, research, and experimentation 100% peer-to-peer autonomous (`diffquorum peer-gate-check`), reserving per-domain lead safety gates strictly for production releases, main-branch merges, and external publications.
   - Update host-level daily brief collectors to exclude `retired` / `archived` seats and aggregate directly from active per-domain lead ledgers.
+
+## 36. `zsh` Unquoted `=session` Command-Path Expansion Trap
+
+- **What broke**: Passing exact `tmux` targets like `=worker-1` through Python's `shlex.quote("=worker-1")` returned the unquoted string `=worker-1` (because `=` is safe in POSIX `sh`), which `zsh` expanded via its `EQUALS` option into a command-path lookup (`zsh: worker-1 not found` or an unintended binary path).
+- **Root-cause fix (Explicit Literal Single Quotes)**:
+  - Never rely on `shlex.quote` for leading-`=` targets executed inside `zsh`; always wrap exact `tmux` session targets in explicit literal single quotes (`'=worker-1'`, escaping embedded single quotes as `'\''`) with a quoted fallback (`'worker-1'`).
+
+## 37. Multi-Desktop Animation Race & Window Stacking on Rapid Space Switching
+
+- **What broke**: Opening multiple terminal windows across macOS Spaces immediately after dispatching `Ctrl+Right` raced against Mission Control's space-switch animation, causing windows meant for desktop `N` to land stacked on desktop `N-1`, and allowing interactive resize sequences during `tmux`/`SSH` attach to skew tiled column widths.
+- **Root-cause fix (Three-Layer Anti-Stacking Lock)**:
+  - Miniaturize the launcher window immediately (`miniaturized = true`) and disable `AppleSpacesSwitchOnActivate` + `DisableWindowSizeSnap` so macOS never swooshes back to an earlier space.
+  - Require two consecutive identical `ManagedSpaceID` probes (`probe_stabilized_space`) before opening windows on a desktop, skip any space still showing terminal windows from a prior step, and execute a post-attach `relock_desktop_bounds` pass to lock exact column coordinates.
+
+## 38. Modern macOS `WindowManager` Spaces Bar Migration & Stale `ioreg` Lock Detection
+
+- **What broke**: On newer macOS releases, Mission Control's Spaces Bar moved from `com.apple.dock` to `com.apple.WindowManager` (breaking Dock-only AppleScript desktop creation), while `ioreg CGSSessionScreenIsLocked` remained `false` during screen lock and desktops `2..N` without Finder desktop icons were misclassified as non-desktops.
+- **Root-cause fix (Native `WindowManager` AX + `loginwindow` Layer + `CGSCopyManagedDisplaySpaces`)**:
+  - Target `com.apple.WindowManager` (falling back to `com.apple.dock`) for `AXIdentifier == "mc.spaces.add"` after `CoreDockSendNotification("com.apple.expose.awake")`.
+  - Detect true lock screen via `CGWindowListCopyWindowInfo(.optionOnScreenOnly)` checking `owner == "loginwindow"` at `layer >= 2000`, and read authoritative `ManagedSpaceID`, `space_uuid`, and `total_desktop_spaces` from `CGSCopyManagedDisplaySpaces`.
+
+## 39. Subscription Status-Bar Add-On Quota Badge Misread as Base Quota Exhaustion
+
+- **What broke**: Automated quota monitors or operators glancing at a CLI status bar misread a secondary add-on / extra-allowance badge (e.g., extra credit pool `0%` or `$0`) as primary subscription exhaustion, triggering premature model fallback or false outage halts while the primary subscription pool still had ample headroom.
+- **Root-cause fix (Primary Pool Verification Before Fallback)**:
+  - Always distinguish primary subscription quota from secondary add-on credit badges; trigger fail-closed model fallback strictly on observed API `429`/quota error receipts rather than unverified status-bar badge scraping.
+
+## 40. Mobile Notification Card Narrow Multi-Column HTML Table Vertical Text Folding
+
+- **What broke**: Rendering multi-host status summaries in 3-column HTML `<table>` cells caused mobile clients (narrow viewport widths on phones and tablets) to wrap Chinese/English headers and status pills into unreadable single-character vertical columns.
+- **Root-cause fix (Full-Width 2-Line Stacked Flow Cards + `nowrap` Pills)**:
+  - Replace narrow multi-column HTML tables with `max-width: 640px` full-width stacked flow sub-cards (`-webkit-text-size-adjust: 100%`, `word-break: break-word`), pairing a 2-line host card with `display: inline-block; white-space: nowrap; flex-shrink: 0` status pills so every phone and tablet viewport renders crisply with zero vertical character folding.

@@ -1075,6 +1075,73 @@ def exercise_suite(temp_root: pathlib.Path) -> None:
     except ValueError:
         pass
 
+    # v0.3.0 primitives coverage: peer-gate-check, topology-check, handoff-check & retrospective
+    import diffquorum.policy as pol
+
+    assert pol.evaluate_peer_equality_and_release_gate(action="daily_coding", actor_seat="w1")["ok"] is True
+    assert pol.evaluate_peer_equality_and_release_gate(action="daily_coding", actor_seat="", coordinator_block_requested=True)["ok"] is False
+    assert pol.evaluate_peer_equality_and_release_gate(action="production_release", actor_seat="w1")["ok"] is False
+    assert pol.evaluate_peer_equality_and_release_gate(action="production_release", actor_seat="w1", release_gatekeeper_seat="lead-1")["ok"] is True
+    try:
+        pol.evaluate_peer_equality_and_release_gate(action="bad_act", actor_seat="w1")
+    except ValueError:
+        pass
+
+    assert pol.evaluate_host_project_lead_topology(host_id="", independent_projects=["a", "b"], active_host_proxy_seat="p0", direct_project_leads=["l1", "l1"])["ok"] is False
+    assert pol.evaluate_host_project_lead_topology(host_id="h2", independent_projects=["a", "b"], active_host_proxy_seat="p0", retired_proxy_seats=["p0"], direct_project_leads=["l1", "l2"])["ok"] is True
+    assert pol.evaluate_host_project_lead_topology(host_id="hub", independent_projects=["a", "b"], is_global_hub=True)["mode"] == "global_hub"
+
+    assert pol.validate_scoped_handoff("not-a-dict")["ok"] is False
+    assert pol.validate_scoped_handoff({"schema": "bad", "goal": "x" * 5000 + "\n" * 45 + "<USER_REQUEST>", "owner_lead": "bad!", "ssot_pointers": [], "hard_guardrails": [], "approval_anchor": "bad"})["ok"] is False
+    assert pol.validate_scoped_handoff({"schema": "diffquorum-scoped-handoff/v1", "goal": "Valid scoped goal here", "owner_lead": "lead-1", "ssot_pointers": ["a.md"], "hard_guardrails": ["g1"]}, require_approval=True)["ok"] is False
+    assert pol.validate_scoped_handoff({"schema": "diffquorum-scoped-handoff/v1", "goal": "Valid scoped goal here", "owner_lead": "lead-1", "ssot_pointers": ["a.md"], "hard_guardrails": ["g1"], "approval_anchor": {"conv_id": "bad", "step_index": 0, "timestamp": "bad"}})["ok"] is False
+    good_ho = {"schema": "diffquorum-scoped-handoff/v1", "goal": "Valid scoped goal here", "owner_lead": "lead-1", "ssot_pointers": ["a.md"], "hard_guardrails": ["g1"], "approval_anchor": {"conv_id": u_a, "step_index": 5, "timestamp": "2026-11-29T12:00:00Z"}}
+    assert pol.validate_scoped_handoff(good_ho, require_approval=True)["ok"] is True
+
+    rdir = temp_root / "retro_cov"
+    assert pol.list_decision_retrospectives(rdir)["counts"]["total"] == 0
+    for bad_call in (
+        lambda: pol.open_decision_retrospective(rdir, title="x", proposal="y"),
+        lambda: pol.review_decision_retrospective(rdir, dec_id="D1", verdict="BAD", retrospective="note"),
+        lambda: pol.review_decision_retrospective(rdir, dec_id="D1", verdict="RIGHT", retrospective="x"),
+        lambda: pol.review_decision_retrospective(rdir, dec_id="D1", verdict="RIGHT", retrospective="missing ledger"),
+    ):
+        try:
+            bad_call()
+        except ValueError:
+            pass
+    pol.open_decision_retrospective(rdir, title="Cov decision 1", proposal="Do thing A cleanly", domain="arch", dec_id="DEC-C1")
+    pol.open_decision_retrospective(rdir, title="Cov decision 2", proposal="Do thing B wrong", domain="ops", dec_id="DEC-C2")
+    for bad_call in (
+        lambda: pol.open_decision_retrospective(rdir, title="Dup", proposal="Dup prop", dec_id="DEC-C1"),
+        lambda: pol.review_decision_retrospective(rdir, dec_id="NOPE", verdict="RIGHT", retrospective="unknown"),
+        lambda: pol.review_decision_retrospective(rdir, dec_id="DEC-C2", verdict="WRONG", retrospective="missing correct_way"),
+    ):
+        try:
+            bad_call()
+        except ValueError:
+            pass
+    pol.review_decision_retrospective(rdir, dec_id="DEC-C1", verdict="RIGHT", retrospective="Worked cleanly")
+    pol.review_decision_retrospective(rdir, dec_id="DEC-C2", verdict="WRONG", retrospective="Failed on edge", correct_way="Use safe quoting")
+    try:
+        pol.review_decision_retrospective(rdir, dec_id="DEC-C1", verdict="RIGHT", retrospective="Double review")
+    except ValueError:
+        pass
+    assert pol.list_decision_retrospectives(rdir)["counts"]["wrong"] == 1
+
+    ho_file = temp_root / "ho_cov.json"
+    ho_file.write_text(json.dumps(good_ho), encoding="utf-8")
+    for argv in (
+        ["peer-gate-check", "--action", "daily_coding", "--actor-seat", "w1"],
+        ["topology-check", "--host", "h2", "--project", "a", "--project", "b", "--direct-lead", "l1", "--direct-lead", "l2"],
+        ["handoff-check", "--packet", str(ho_file), "--require-approval"],
+        ["retrospective", "open", "--ledger-dir", str(rdir), "--title", "CLI Dec", "--proposal", "CLI prop", "--dec-id", "DEC-C3"],
+        ["retrospective", "review", "--ledger-dir", str(rdir), "--dec-id", "DEC-C3", "--verdict", "RIGHT", "--retrospective", "CLI ok"],
+        ["retrospective", "list", "--ledger-dir", str(rdir)],
+    ):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            assert cli.main(argv) == 0
+
     shutil.rmtree(ws, ignore_errors=True)
 
 

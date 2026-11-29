@@ -52,8 +52,14 @@ from .policy import (
     audit_master_dictionary_drift,
     evaluate_blast_radius_route,
     evaluate_discussion_plan,
+    evaluate_host_project_lead_topology,
+    evaluate_peer_equality_and_release_gate,
     evaluate_post_launch_blind_eval,
+    list_decision_retrospectives,
+    open_decision_retrospective,
+    review_decision_retrospective,
     validate_mm_autopsy_packet,
+    validate_scoped_handoff,
 )
 from .wake_gates import evaluate_six_gates, is_explicit_approval_text, revocation_applies_to_scope
 
@@ -367,6 +373,46 @@ def main(argv: list[str] | None = None) -> int:
     p_dict.add_argument("--dict", dest="dict_path", required=True)
     p_dict.add_argument("--target", required=True)
     p_dict.add_argument("--exclude", action="append", default=[])
+
+    # 15. v0.3.0 Governance & Coordination Primitives (peer-gate-check, topology-check, handoff-check, retrospective)
+    p_pg = sub.add_parser("peer-gate-check", help="校验日常平权自主推进 vs 仅上线/合入/发版激活工程安全闸", allow_abbrev=False)
+    p_pg.add_argument("--action", required=True)
+    p_pg.add_argument("--actor-seat", required=True)
+    p_pg.add_argument("--coordinator-block-requested", action="store_true")
+    p_pg.add_argument("--release-gatekeeper-seat", default="")
+
+    p_tp = sub.add_parser("topology-check", help="校验多领域主机禁设跨领域代理二传手、坚持领域主控直连", allow_abbrev=False)
+    p_tp.add_argument("--host", required=True)
+    p_tp.add_argument("--project", action="append", default=[])
+    p_tp.add_argument("--active-proxy-seat", default="")
+    p_tp.add_argument("--direct-lead", action="append", default=[])
+    p_tp.add_argument("--retired-proxy-seat", action="append", default=[])
+    p_tp.add_argument("--global-hub", action="store_true")
+
+    p_ho = sub.add_parser("handoff-check", help="校验五要素切片移交协议包并拦截原始长对话倾倒 (>4KB / >40行)", allow_abbrev=False)
+    p_ho.add_argument("--packet", required=True)
+    p_ho.add_argument("--require-approval", action="store_true")
+
+    p_ret = sub.add_parser("retrospective", help="决策登记与对错复盘协议 (RIGHT -> SFT, WRONG -> SFT + 对比 DPO)", allow_abbrev=False)
+    ret_sub = p_ret.add_subparsers(dest="retro_action", required=True)
+
+    p_ret_open = ret_sub.add_parser("open", help="登记一项待跟踪决策", allow_abbrev=False)
+    p_ret_open.add_argument("--ledger-dir", required=True)
+    p_ret_open.add_argument("--title", required=True)
+    p_ret_open.add_argument("--proposal", required=True)
+    p_ret_open.add_argument("--domain", default="general")
+    p_ret_open.add_argument("--dec-id", default="")
+
+    p_ret_rev = ret_sub.add_parser("review", help="复盘结单并自动导出 SFT / 对比 DPO 训练样本", allow_abbrev=False)
+    p_ret_rev.add_argument("--ledger-dir", required=True)
+    p_ret_rev.add_argument("--dec-id", required=True)
+    p_ret_rev.add_argument("--verdict", required=True, choices=("RIGHT", "WRONG"))
+    p_ret_rev.add_argument("--retrospective", required=True)
+    p_ret_rev.add_argument("--correct-way", default="")
+
+    p_ret_ls = ret_sub.add_parser("list", help="查询历史决策复盘统计与条目", allow_abbrev=False)
+    p_ret_ls.add_argument("--ledger-dir", required=True)
+    p_ret_ls.add_argument("--limit", type=int, default=20)
 
     args = parser.parse_args(argv)
     try:
@@ -810,6 +856,54 @@ def main(argv: list[str] | None = None) -> int:
             rep = audit_master_dictionary_drift(args.dict_path, args.target, exclude_paths=args.exclude)
             _out(rep)
             return 0 if rep["ok"] else 2
+
+        if args.cmd == "peer-gate-check":
+            rep = evaluate_peer_equality_and_release_gate(
+                action=args.action,
+                actor_seat=args.actor_seat,
+                coordinator_block_requested=args.coordinator_block_requested,
+                release_gatekeeper_seat=args.release_gatekeeper_seat,
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "topology-check":
+            rep = evaluate_host_project_lead_topology(
+                host_id=args.host,
+                independent_projects=args.project,
+                active_host_proxy_seat=args.active_proxy_seat,
+                direct_project_leads=args.direct_lead,
+                retired_proxy_seats=args.retired_proxy_seat,
+                is_global_hub=args.global_hub,
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "handoff-check":
+            pkt, _sha = _read_json_nofollow_bounded(args.packet)
+            rep = validate_scoped_handoff(pkt, require_approval=args.require_approval)
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "retrospective":
+            ldir = pathlib.Path(args.ledger_dir).expanduser().resolve()
+            if args.retro_action == "open":
+                _out(open_decision_retrospective(ldir, title=args.title, proposal=args.proposal, domain=args.domain, dec_id=args.dec_id))
+                return 0
+            if args.retro_action == "review":
+                _out(
+                    review_decision_retrospective(
+                        ldir,
+                        dec_id=args.dec_id,
+                        verdict=args.verdict,
+                        retrospective=args.retrospective,
+                        correct_way=args.correct_way,
+                    )
+                )
+                return 0
+            if args.retro_action == "list":
+                _out(list_decision_retrospectives(ldir, limit=args.limit))
+                return 0
     except Exception as exc:
         _out({"ok": False, "error": str(exc)})
         return 2

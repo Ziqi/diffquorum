@@ -3067,6 +3067,163 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
         )
         self.assertTrue(synced["ok"], synced)
 
+    def test_41_v030_peer_gate_topology_handoff_and_retrospective(self) -> None:
+        from diffquorum.policy import (
+            evaluate_host_project_lead_topology,
+            evaluate_peer_equality_and_release_gate,
+            list_decision_retrospectives,
+            open_decision_retrospective,
+            review_decision_retrospective,
+            validate_scoped_handoff,
+        )
+
+        # 1) peer-gate-check: daily peer equality vs release-only safety gatekeeper
+        daily_ok = evaluate_peer_equality_and_release_gate(action="daily_coding", actor_seat="worker-a")
+        self.assertTrue(daily_ok["ok"])
+        self.assertFalse(daily_ok["requires_coordinator_approval"])
+        daily_blk = evaluate_peer_equality_and_release_gate(
+            action="experiment", actor_seat="worker-a", coordinator_block_requested=True
+        )
+        self.assertFalse(daily_blk["ok"])
+        rel_bad = evaluate_peer_equality_and_release_gate(action="production_release", actor_seat="worker-a")
+        self.assertFalse(rel_bad["ok"])
+        rel_ok = evaluate_peer_equality_and_release_gate(
+            action="production_release", actor_seat="worker-a", release_gatekeeper_seat="domain-lead-1"
+        )
+        self.assertTrue(rel_ok["ok"])
+        self.assertTrue(rel_ok["requires_release_gatekeeper"])
+        with self.assertRaises(ValueError):
+            evaluate_peer_equality_and_release_gate(action="unknown_action", actor_seat="worker-a")
+
+        # 2) topology-check: forbid cross-domain proxy on multi-project non-hub hosts
+        bad_top = evaluate_host_project_lead_topology(
+            host_id="node-b",
+            independent_projects=["domain-a", "domain-b"],
+            active_host_proxy_seat="00-node-b-proxy",
+            direct_project_leads=["lead-a", "lead-b"],
+        )
+        self.assertFalse(bad_top["ok"])
+        self.assertTrue(any("cross_project_proxy_forbidden" in x for x in bad_top["issues"]))
+        good_top = evaluate_host_project_lead_topology(
+            host_id="node-b",
+            independent_projects=["domain-a", "domain-b"],
+            active_host_proxy_seat="00-node-b-proxy",
+            retired_proxy_seats=["00-node-b-proxy"],
+            direct_project_leads=["lead-a", "lead-b"],
+        )
+        self.assertTrue(good_top["ok"])
+        self.assertEqual(good_top["mode"], "direct_project_leads")
+
+        # 3) handoff-check: 5-element sliced packet passes; raw transcript dumps fail closed
+        valid_pkt = {
+            "schema": "diffquorum-scoped-handoff/v1",
+            "goal": "Implement deterministic release checklist across domain leads",
+            "owner_lead": "domain-lead-1",
+            "ssot_pointers": ["docs/ARCHITECTURE.md", "CHANGELOG.md"],
+            "hard_guardrails": ["zero-delete", "no-secret-leak"],
+            "approval_anchor": {
+                "conv_id": "-".join(("11111111", "1111", "4111", "8111", "111111111111")),
+                "step_index": 42,
+                "timestamp": "2026-11-29T12:00:00Z",
+            },
+        }
+        self.assertTrue(validate_scoped_handoff(valid_pkt, require_approval=True)["ok"])
+        dump_pkt = dict(valid_pkt, goal="Dump <USER_REQUEST> raw transcript.jsonl log here")
+        dump_res = validate_scoped_handoff(dump_pkt)
+        self.assertFalse(dump_res["ok"])
+        self.assertIn("raw_transcript_dump_forbidden", dump_res["issues"])
+        # UTF-8 byte cap (>4096 bytes even if <4096 chars), escaped-quote transcript dump, Windows literal paths & U+2028
+        utf8_big = dict(valid_pkt, ssot_pointers=["中" * 1500])
+        self.assertTrue(any("payload_too_large" in i for i in validate_scoped_handoff(utf8_big)["issues"]))
+        cr_many = dict(valid_pkt, ssot_pointers=["a" + "\r" * 45 + "b"])
+        self.assertTrue(any("too_many_lines" in i for i in validate_scoped_handoff(cr_many)["issues"]))
+        u2028_many = dict(valid_pkt, ssot_pointers=["a" + "\u2028" * 45 + "b"])
+        self.assertTrue(any("too_many_lines" in i for i in validate_scoped_handoff(u2028_many)["issues"]))
+        escaped_dump = dict(valid_pkt, goal='Pasted {"tool_calls": [], "truncated_fields": []} snippet')
+        self.assertIn("raw_transcript_dump_forbidden", validate_scoped_handoff(escaped_dump)["issues"])
+        win_paths = dict(valid_pkt, ssot_pointers=[r"C:\new\release\notes\r1\n2" * 5])
+        self.assertTrue(validate_scoped_handoff(win_paths)["ok"])
+
+        # 4) retrospective protocol: RIGHT -> SFT only; WRONG -> SFT + contrastive DPO + crash-retry/symlink/auto-ID guards
+        with tempfile.TemporaryDirectory() as td:
+            ldir = pathlib.Path(td) / "retro"
+            o1 = open_decision_retrospective(
+                ldir, title="Use direct domain leads", proposal="Retire host proxy and connect hub directly to leads", domain="topology", dec_id="DEC-001"
+            )
+            self.assertTrue(o1["ok"])
+            r1 = review_decision_retrospective(ldir, dec_id="DEC-001", verdict="RIGHT", retrospective="Eliminated relay context bleed")
+            self.assertTrue(r1["sft_exported"] and not r1["dpo_exported"])
+            # Re-reviewing an already closed decision MUST fail closed (no duplicate/contradictory training samples)
+            with self.assertRaises(ValueError):
+                review_decision_retrospective(ldir, dec_id="DEC-001", verdict="WRONG", retrospective="Duplicate attempt", correct_way="Other")
+
+            o2 = open_decision_retrospective(
+                ldir, title="Use unquoted =session in zsh", proposal="Pass shlex.quote('=sess') directly to zsh", domain="shell", dec_id="DEC-002"
+            )
+            self.assertTrue(o2["ok"])
+            r2 = review_decision_retrospective(
+                ldir,
+                dec_id="DEC-002",
+                verdict="WRONG",
+                correct_way="Wrap exact tmux targets in literal single quotes '=sess'",
+                retrospective="zsh EQUALS option expanded unquoted =sess into command path lookup",
+            )
+            self.assertTrue(r2["sft_exported"] and r2["dpo_exported"])
+            dpo_lines = (ldir / "dpo_contrast.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(dpo_lines), 1)
+            dpo_obj = json.loads(dpo_lines[0])
+            self.assertIn("literal single quotes", dpo_obj["chosen"])
+            self.assertIn("shlex.quote", dpo_obj["rejected"])
+
+            # Auto-ID collision avoidance when explicit custom DEC-YYYYMMDD-002 occupies slot
+            import datetime as _dt
+            today_tag = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d")
+            ldir_auto = pathlib.Path(td) / "retro_auto"
+            open_decision_retrospective(
+                ldir_auto, title="Reserve slot 002", proposal="Pre-book explicit id", dec_id=f"DEC-{today_tag}-002"
+            )
+            auto_rec = open_decision_retrospective(ldir_auto, title="Auto assign next free slot", proposal="Skip occupied 002")
+            self.assertEqual(auto_rec["decision"]["dec_id"], f"DEC-{today_tag}-003")
+
+            # Symlink DPO pre-check MUST abort before mutating SFT (zero orphaned SFT export)
+            ldir_sym = pathlib.Path(td) / "retro_sym"
+            open_decision_retrospective(ldir_sym, title="Symlink DPO test", proposal="Initial proposal", dec_id="DEC-SYM")
+            (ldir_sym / "dpo_contrast.jsonl").symlink_to(pathlib.Path(td) / "escape.jsonl")
+            with self.assertRaises(ValueError):
+                review_decision_retrospective(
+                    ldir_sym, dec_id="DEC-SYM", verdict="WRONG", correct_way="Safe path", retrospective="Blocked symlink"
+                )
+            self.assertFalse((ldir_sym / "sft_train.jsonl").exists())
+
+            # Crash-retry verdict conflict MUST fail closed
+            ldir_crash = pathlib.Path(td) / "retro_crash"
+            open_decision_retrospective(ldir_crash, title="Crash retry test", proposal="Initial proposal", dec_id="DEC-CR")
+            (ldir_crash / "sft_train.jsonl").write_text(
+                json.dumps({"dec_id": "DEC-CR", "verdict": "RIGHT", "messages": []}) + "\n", encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                review_decision_retrospective(
+                    ldir_crash, dec_id="DEC-CR", verdict="WRONG", correct_way="Other way", retrospective="Conflicting retry"
+                )
+
+            ls = list_decision_retrospectives(ldir)
+            self.assertEqual(ls["counts"], {"total": 2, "open": 0, "right": 1, "wrong": 1})
+
+            # End-to-end CLI smoke across all 4 new commands
+            p_pg = self.run_cli("peer-gate-check", "--action", "daily_coding", "--actor-seat", "worker-a")
+            self.assertTrue(json.loads(p_pg.stdout.decode("utf-8"))["ok"])
+            p_tp = self.run_cli(
+                "topology-check", "--host", "node-b", "--project", "a", "--project", "b",
+                "--direct-lead", "lead-a", "--direct-lead", "lead-b",
+            )
+            self.assertTrue(json.loads(p_tp.stdout.decode("utf-8"))["ok"])
+            pkt_p = pathlib.Path(td) / "handoff.json"
+            pkt_p.write_text(json.dumps(valid_pkt), encoding="utf-8")
+            p_ho = self.run_cli("handoff-check", "--packet", str(pkt_p), "--require-approval")
+            self.assertTrue(json.loads(p_ho.stdout.decode("utf-8"))["ok"])
+            p_rl = self.run_cli("retrospective", "list", "--ledger-dir", str(ldir))
+            self.assertEqual(json.loads(p_rl.stdout.decode("utf-8"))["counts"]["total"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

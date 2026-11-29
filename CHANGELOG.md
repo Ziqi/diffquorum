@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.0 (2026-11-29)
+
+Major multi-agent governance, coordination topology & retrospective protocol release (zero third-party dependencies, Python 3.10+ stdlib only):
+
+- **Four New Universal Clean-Room Governance Primitives (`src/diffquorum/policy.py`, `src/diffquorum/cli.py`)**:
+  - **`peer-gate-check` (`evaluate_peer_equality_and_release_gate`)**: Codifies daily peer-to-peer autonomy (`daily_coding`, `experiment`, `research`, `local_test`, `draft_doc`, `benchmark`, `bug_triage` require zero administrative coordinator approval) while reserving domain-lead engineering safety gates strictly for `production_release`, `main_branch_merge`, and `external_publish`.
+  - **`topology-check` (`evaluate_host_project_lead_topology`)**: Fail-closed validator blocking cross-domain intermediary proxy dispatchers on non-hub multi-project hosts (`>=2` independent domains -> hub connects directly to per-domain project leads, eliminating relay hops and cross-domain context bleed).
+  - **`handoff-check` (`validate_scoped_handoff`)**: Strict 5-element context-sliced handoff validator (`diffquorum-scoped-handoff/v1`: `goal`, `owner_lead`, `ssot_pointers`, `hard_guardrails`, optional/required `approval_anchor`) deterministically rejecting raw transcript dumps (`>4096` chars, `>40` lines, or raw transcript tags).
+  - **`retrospective` (`open_decision_retrospective`, `review_decision_retrospective`, `list_decision_retrospectives`)**: Atomic `O_NOFOLLOW` `0600` + `fcntl.flock` decision retrospective ledger exporting `RIGHT -> sft_train.jsonl` and `WRONG -> sft_train.jsonl + contrastive dpo_contrast.jsonl (chosen vs rejected)` with zero deletions.
+- **Six New Production Pitfalls (`docs/PITFALLS_AND_FIXES.md` `## 35`–`## 40`)**: Direct per-domain project-lead topology (`#35`), `zsh` unquoted `=session` command-path expansion (`#36`), multi-desktop animation race & 3-layer anti-stacking locks (`#37`), modern macOS `WindowManager` Spaces Bar migration & `loginwindow` lock detection (`#38`), subscription status-bar add-on badge misread (`#39`), and mobile notification card stacked flow layout preventing vertical text folding (`#40`).
+- **Consolidated Hardening from `0.2.x` Development Wave**: Includes `discuss-check` (`D0–D2`), `route-risk` (`R0–R3`), `blind-eval-check` (`B0–B2`), `mm-verify` (`Fold-A/B`), `dict-check`, `doc_sync_gate.py`, sentence-0 approval critique parsing, role-scoped `fleet`/`line`/`self` pending banners & `Stop` consistency gate, native `send_message` cursor bridge, single-UUID anti-lockout, and 9 multi-host pitfalls (`## 26`–`## 34`).
+
 ## [Unreleased]
 
 Merged the full multi-seat operational hardening wave into `main` (zero third-party dependencies, Python 3.10+ stdlib only):

@@ -13,6 +13,8 @@ Clean-room multi-agent governance policies (`policy.py`):
 
 from __future__ import annotations
 
+import datetime as dt
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -20,6 +22,7 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import stat
 import urllib.parse
 from typing import Any
@@ -934,3 +937,445 @@ def audit_master_dictionary_drift(
         "finding_count": len(findings),
         "findings": findings,
     }
+
+
+PEER_EQUALITY_DAILY_ACTIONS: frozenset[str] = frozenset(
+    {"daily_coding", "experiment", "research", "local_test", "draft_doc", "benchmark", "bug_triage"}
+)
+RELEASE_GATEKEEPER_ACTIONS: frozenset[str] = frozenset(
+    {"production_release", "main_branch_merge", "external_publish"}
+)
+SAFE_LEAD_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$")
+UUID_V4_STR_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+ISO_TS_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+RAW_TRANSCRIPT_DUMP_RE = re.compile(
+    r"(?:<USER_REQUEST>|<SYSTEM_MESSAGE>|PLANNER_RESPONSE|transcript\.jsonl|\"tool_calls\"\s*:|\"truncated_fields\"\s*:)",
+    re.IGNORECASE,
+)
+MAX_SCOPED_HANDOFF_CHARS = 4096
+MAX_SCOPED_HANDOFF_LINES = 40
+
+
+def evaluate_peer_equality_and_release_gate(
+    *,
+    action: str,
+    actor_seat: str,
+    coordinator_block_requested: bool = False,
+    release_gatekeeper_seat: str = "",
+) -> dict[str, Any]:
+    """Enforces daily peer-to-peer autonomy while reserving domain-lead safety gates strictly for releases."""
+    act = str(action or "").strip().lower()
+    seat = str(actor_seat or "").strip()
+    gatekeeper = str(release_gatekeeper_seat or "").strip()
+    issues: list[str] = []
+
+    if not seat:
+        issues.append("missing_actor_seat")
+
+    if act in PEER_EQUALITY_DAILY_ACTIONS:
+        if coordinator_block_requested:
+            issues.append("peer_equality_violation:coordinator_administrative_block_on_daily_work")
+        return {
+            "ok": len(issues) == 0,
+            "mode": "peer_equality_autonomous",
+            "action": act,
+            "actor_seat": seat,
+            "requires_coordinator_approval": False,
+            "requires_release_gatekeeper": False,
+            "release_gatekeeper_seat": "",
+            "issues": issues,
+        }
+
+    if act in RELEASE_GATEKEEPER_ACTIONS:
+        if not gatekeeper:
+            issues.append("missing_engineering_release_gatekeeper")
+        return {
+            "ok": len(issues) == 0,
+            "mode": "engineering_release_gatekeeper",
+            "action": act,
+            "actor_seat": seat,
+            "requires_coordinator_approval": False,
+            "requires_release_gatekeeper": True,
+            "release_gatekeeper_seat": gatekeeper,
+            "issues": issues,
+        }
+
+    raise ValueError(
+        f"Unsupported action {action!r}; expected daily peer action {sorted(PEER_EQUALITY_DAILY_ACTIONS)} "
+        f"or release gate action {sorted(RELEASE_GATEKEEPER_ACTIONS)}"
+    )
+
+
+def evaluate_host_project_lead_topology(
+    *,
+    host_id: str,
+    independent_projects: list[str] | tuple[str, ...],
+    active_host_proxy_seat: str = "",
+    direct_project_leads: list[str] | tuple[str, ...] = (),
+    retired_proxy_seats: list[str] | tuple[str, ...] = (),
+    is_global_hub: bool = False,
+) -> dict[str, Any]:
+    """Blocks cross-domain intermediary proxy dispatchers on non-hub multi-project hosts."""
+    hid = str(host_id or "").strip().lower()
+    projs = [str(p).strip() for p in independent_projects if str(p).strip()]
+    leads = [str(s).strip() for s in direct_project_leads if str(s).strip()]
+    proxy = str(active_host_proxy_seat or "").strip()
+    retired = [str(s).strip() for s in retired_proxy_seats if str(s).strip()]
+    issues: list[str] = []
+
+    if not hid:
+        issues.append("missing_host_id")
+    if len(projs) >= 2 and not is_global_hub:
+        if proxy and proxy not in retired:
+            issues.append(f"cross_project_proxy_forbidden:{hid}:{proxy}")
+        if len(leads) < len(projs):
+            issues.append(f"insufficient_direct_project_leads:{len(leads)}<{len(projs)}")
+        if len(set(leads)) != len(leads):
+            issues.append("duplicate_direct_project_lead")
+
+    mode = "direct_project_leads" if (len(projs) >= 2 and not is_global_hub) else ("global_hub" if is_global_hub else "single_project_host")
+    return {
+        "ok": len(issues) == 0,
+        "host_id": hid,
+        "is_global_hub": bool(is_global_hub),
+        "independent_project_count": len(projs),
+        "direct_project_leads": leads,
+        "active_host_proxy_seat": proxy if proxy not in retired else "",
+        "retired_proxy_seats": retired,
+        "mode": mode,
+        "issues": issues,
+    }
+
+
+def _iter_json_strings(obj: Any) -> list[str]:
+    """Iteratively collects all string keys and leaf string values from a JSON-like object."""
+    out: list[str] = []
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    out.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return out
+
+
+def validate_scoped_handoff(
+    packet: Any,
+    *,
+    require_approval: bool = False,
+) -> dict[str, Any]:
+    """Validates a strict 5-element context-sliced handoff packet (rejecting raw transcript dumps)."""
+    if not isinstance(packet, dict):
+        return {"ok": False, "issue_count": 1, "issues": ["handoff_must_be_json_object"]}
+
+    issues: list[str] = []
+    serialized = json.dumps(packet, ensure_ascii=False)
+    serialized_bytes = len(serialized.encode("utf-8"))
+    if serialized_bytes > MAX_SCOPED_HANDOFF_CHARS:
+        issues.append(f"payload_too_large:{serialized_bytes}>{MAX_SCOPED_HANDOFF_CHARS}")
+
+    leaf_strings = _iter_json_strings(packet)
+    line_breaks = 0
+    for s in leaf_strings:
+        norm = s.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
+        line_breaks += norm.count("\n")
+    line_est = line_breaks + 1
+    if line_est > MAX_SCOPED_HANDOFF_LINES:
+        issues.append(f"too_many_lines:{line_est}>{MAX_SCOPED_HANDOFF_LINES}")
+    if RAW_TRANSCRIPT_DUMP_RE.search(serialized) or any(RAW_TRANSCRIPT_DUMP_RE.search(s) for s in leaf_strings):
+        issues.append("raw_transcript_dump_forbidden")
+
+    if str(packet.get("schema") or "") != "diffquorum-scoped-handoff/v1":
+        issues.append("invalid_schema_expected_diffquorum-scoped-handoff/v1")
+
+    goal = str(packet.get("goal") or "").strip()
+    if len(goal) < 8 or len(goal) > 400:
+        issues.append("goal_must_be_8_to_400_chars")
+
+    owner = str(packet.get("owner_lead") or "").strip()
+    if not SAFE_LEAD_TOKEN_RE.fullmatch(owner):
+        issues.append("invalid_owner_lead_identifier")
+
+    ssot = packet.get("ssot_pointers")
+    if not isinstance(ssot, list) or not (1 <= len(ssot) <= 12) or not all(isinstance(x, str) and x.strip() for x in ssot):
+        issues.append("ssot_pointers_must_be_1_to_12_nonempty_strings")
+
+    guards = packet.get("hard_guardrails")
+    if not isinstance(guards, list) or not (1 <= len(guards) <= 12) or not all(isinstance(x, str) and x.strip() for x in guards):
+        issues.append("hard_guardrails_must_be_1_to_12_nonempty_strings")
+
+    anchor = packet.get("approval_anchor")
+    if anchor is None or anchor == {}:
+        if require_approval:
+            issues.append("approval_anchor_required")
+    elif not isinstance(anchor, dict):
+        issues.append("approval_anchor_must_be_object")
+    else:
+        cid = str(anchor.get("conv_id") or "").strip()
+        si = anchor.get("step_index")
+        ts = str(anchor.get("timestamp") or "").strip()
+        if not UUID_V4_STR_RE.fullmatch(cid):
+            issues.append("approval_anchor_invalid_conv_id_uuid")
+        if not isinstance(si, int) or isinstance(si, bool) or si <= 0:
+            issues.append("approval_anchor_invalid_step_index")
+        if not ISO_TS_STR_RE.fullmatch(ts):
+            issues.append("approval_anchor_invalid_iso_timestamp")
+
+    return {"ok": len(issues) == 0, "issue_count": len(issues), "issues": issues}
+
+
+def _write_all_fd(fd: int, raw: bytes) -> None:
+    view = memoryview(raw)
+    total = 0
+    while total < len(raw):
+        written = os.write(fd, view[total:])
+        if written <= 0:
+            raise OSError("Short write: zero bytes written")
+        total += written
+
+
+def _atomic_write_json_0600(target: pathlib.Path, obj: Any) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink target: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    raw = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            _write_all_fd(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _append_jsonl_0600(target: pathlib.Path, record: dict[str, Any]) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink target: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        _write_all_fd(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _retrospective_paths(ledger_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+    base = ledger_dir.resolve()
+    return base / "decisions.json", base / "sft_train.jsonl", base / "dpo_contrast.jsonl", base / ".retrospective.lock"
+
+
+def open_decision_retrospective(
+    ledger_dir: pathlib.Path,
+    *,
+    title: str,
+    proposal: str,
+    domain: str = "general",
+    dec_id: str = "",
+) -> dict[str, Any]:
+    """Records a tracked architecture/operational decision under exclusive flock (zero deletions)."""
+    t = str(title or "").strip()
+    prop = str(proposal or "").strip()
+    if len(t) < 3 or len(prop) < 3:
+        raise ValueError("title and proposal must each be at least 3 non-whitespace characters")
+    decisions_p, _sft_p, _dpo_p, lock_p = _retrospective_paths(ledger_dir)
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(str(lock_p), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        rows: list[dict[str, Any]] = []
+        if decisions_p.is_file():
+            doc, _ = _read_json_nofollow_bounded(decisions_p)
+            rows = list(doc.get("decisions") or [])
+        now_s = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        existing_ids = {str(r.get("dec_id") or "") for r in rows}
+        explicit_id = str(dec_id or "").strip()
+        if explicit_id:
+            if explicit_id in existing_ids:
+                raise ValueError(f"Duplicate decision ID: {explicit_id}")
+            did = explicit_id
+        else:
+            day_tag = now_s[:10].replace("-", "")
+            seq = len(rows) + 1
+            while f"DEC-{day_tag}-{seq:03d}" in existing_ids:
+                seq += 1
+            did = f"DEC-{day_tag}-{seq:03d}"
+        rec = {
+            "dec_id": did,
+            "title": t,
+            "proposal": prop,
+            "domain": str(domain or "general").strip(),
+            "verdict": "OPEN",
+            "correct_way": "",
+            "retrospective": "",
+            "created_at": now_s,
+            "reviewed_at": "",
+        }
+        rows.append(rec)
+        _atomic_write_json_0600(decisions_p, {"schema": "diffquorum-retrospective/v1", "decisions": rows})
+        return {"ok": True, "decision": rec, "total": len(rows)}
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def _scan_jsonl_dec_verdict(target: pathlib.Path, dec_id: str) -> tuple[bool, str]:
+    """Opens a JSONL ledger with O_NOFOLLOW and streams line-by-line to detect an existing dec_id and verdict."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(target), flags)
+    except FileNotFoundError:
+        return False, ""
+    except OSError as exc:
+        raise ValueError(f"Refusing non-regular or symlink JSONL target {target}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular JSONL target: {target}")
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            for raw_ln in fh:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("dec_id") == dec_id:
+                    return True, str(obj.get("verdict") or "").strip().upper()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return False, ""
+
+
+def review_decision_retrospective(
+    ledger_dir: pathlib.Path,
+    *,
+    dec_id: str,
+    verdict: str,
+    retrospective: str,
+    correct_way: str = "",
+) -> dict[str, Any]:
+    """Closes an OPEN tracked decision as RIGHT (-> SFT) or WRONG (-> SFT + contrastive DPO pair) crash-consistently."""
+    verd = str(verdict or "").strip().upper()
+    if verd not in ("RIGHT", "WRONG"):
+        raise ValueError("verdict must be RIGHT or WRONG")
+    retro = str(retrospective or "").strip()
+    if len(retro) < 3:
+        raise ValueError("retrospective note must be at least 3 characters")
+    decisions_p, sft_p, dpo_p, lock_p = _retrospective_paths(ledger_dir)
+    if not decisions_p.is_file():
+        raise ValueError(f"Decision ledger not found: {decisions_p}")
+    lock_fd = os.open(str(lock_p), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        doc, _ = _read_json_nofollow_bounded(decisions_p)
+        rows = list(doc.get("decisions") or [])
+        target: dict[str, Any] | None = None
+        for r in rows:
+            if r.get("dec_id") == dec_id:
+                target = r
+                break
+        if target is None:
+            raise ValueError(f"Unknown decision ID: {dec_id}")
+        if str(target.get("verdict") or "").upper() != "OPEN":
+            raise ValueError(f"Decision {dec_id} is already closed ({target.get('verdict')}); re-review forbidden")
+        cw = str(correct_way or "").strip()
+        if verd == "WRONG" and len(cw) < 3:
+            raise ValueError("WRONG verdict requires a non-empty correct_way (>= 3 chars) for contrastive DPO export")
+        effective_correct = cw or str(target["proposal"])
+        now_s = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Pre-validate BOTH export targets (O_NOFOLLOW) and detect crash-retry verdict conflicts BEFORE any mutation
+        sft_found, sft_prev_verd = _scan_jsonl_dec_verdict(sft_p, dec_id)
+        dpo_found, _dpo_prev_verd = _scan_jsonl_dec_verdict(dpo_p, dec_id)
+        if sft_found and sft_prev_verd and sft_prev_verd != verd:
+            raise ValueError(
+                f"Crash-retry verdict conflict for {dec_id}: existing SFT export has verdict={sft_prev_verd}, requested={verd}"
+            )
+        if dpo_found and verd != "WRONG":
+            raise ValueError(
+                f"Crash-retry conflict for {dec_id}: existing DPO export requires verdict=WRONG, requested={verd}"
+            )
+
+        # Export idempotently BEFORE flipping decisions.json to closed (crash-safe retry without duplicate samples)
+        prompt_txt = f"[{target['domain']}] Decision review: {target['title']}"
+        if not sft_found:
+            _append_jsonl_0600(
+                sft_p,
+                {
+                    "dec_id": dec_id,
+                    "verdict": verd,
+                    "messages": [
+                        {"role": "user", "content": prompt_txt},
+                        {"role": "assistant", "content": f"{effective_correct}\n(Retrospective: {retro})"},
+                    ],
+                    "ts": now_s,
+                },
+            )
+        dpo_written = False
+        if verd == "WRONG":
+            if not dpo_found:
+                _append_jsonl_0600(
+                    dpo_p,
+                    {
+                        "dec_id": dec_id,
+                        "verdict": verd,
+                        "prompt": prompt_txt,
+                        "chosen": f"{effective_correct} (Retrospective: {retro})",
+                        "rejected": str(target["proposal"]),
+                        "ts": now_s,
+                    },
+                )
+            dpo_written = True
+
+        target["verdict"] = verd
+        target["correct_way"] = effective_correct
+        target["retrospective"] = retro
+        target["reviewed_at"] = now_s
+        _atomic_write_json_0600(decisions_p, {"schema": "diffquorum-retrospective/v1", "decisions": rows})
+        return {
+            "ok": True,
+            "decision": target,
+            "sft_exported": True,
+            "dpo_exported": dpo_written,
+            "sft_path": str(sft_p),
+            "dpo_path": str(dpo_p) if dpo_written else "",
+        }
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def list_decision_retrospectives(ledger_dir: pathlib.Path, *, limit: int = 20) -> dict[str, Any]:
+    decisions_p, _sft_p, _dpo_p, _lock_p = _retrospective_paths(ledger_dir)
+    if not decisions_p.is_file():
+        return {"ok": True, "counts": {"total": 0, "open": 0, "right": 0, "wrong": 0}, "decisions": []}
+    doc, _ = _read_json_nofollow_bounded(decisions_p)
+    rows = list(doc.get("decisions") or [])
+    counts = {
+        "total": len(rows),
+        "open": sum(1 for r in rows if r.get("verdict") == "OPEN"),
+        "right": sum(1 for r in rows if r.get("verdict") == "RIGHT"),
+        "wrong": sum(1 for r in rows if r.get("verdict") == "WRONG"),
+    }
+    return {"ok": True, "counts": counts, "decisions": rows[-max(1, int(limit)):]}
