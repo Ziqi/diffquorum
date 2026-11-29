@@ -347,3 +347,20 @@ Every guardrail in `diffquorum` came from a real failure mode hit while running 
 - **Architectural Fix**:
   - Have restricted mesh gatekeepers immediately bridge persisted cross-host tickets into the local bus CLI (resolving host-local seat aliases from declarative fleet config) while strictly anchoring silent tags (`【INFO-SYNC】` / `【TERMINAL-ACK】`) at character index `0` with `P2` priority for silent acks (`INFO-SYNC`, `TERMINAL-ACK`, `DIRECTIVE-ACK`, `ACK`) and `P1` for actionable tickets.
   - Add a leading standalone approval splitter (`LEADING_STANDALONE_APPROVAL_SPLIT_RE` matching `[，,。\.；;！!：:\n]` while explicitly excluding `?`/`？`) on sentence `0` in `is_explicit_approval_text` (`wake_gates.py`), keeping all partial-scope restrictions (`只批`/`仅限`/`跳过`/`如果`) and revocations (`不要执行`) 100% fail-closed.
+
+## 42. Asymmetric Embedding Vertical Vector Inspector Guardrails ("1 Hub Dict + N Vertical Inspectors" & Pre-Vectorization Corpus Hygiene Gate)
+- **Failure Mode**:
+  1. Blending heterogeneous domain experiment logs, project specifications, and fleet infrastructure docs into a single shared vector index causes cross-domain semantic drift and noisy recall.
+  2. Ingesting raw, uncurated drafts or academic-bloat docs directly into vector stores amplifies contradictions and stale guidance ("garbage in, high-confidence hallucinations out").
+  3. Using symmetric prompts or `fp16` storage on asymmetric dense embedding models (such as `embeddinggemma-2`) introduces subnormal attenuation distortion; default SQLite `FTS5 unicode61` tokenizers split structured hyphenated identifiers (`EXP-L22` -> `EXP` + `L22`); flat top-K lists blend verified living rules with falsified dead-ends; and lid-closed/offline portable embedding hosts stall pre-flight retrieval.
+- **Root Cause**: Treating vectorization as a single monolithic dump rather than pairing a lightweight coordinator infrastructure dictionary with physically isolated, corpus-audited per-project vertical inspectors.
+- **Architectural Fix (Golden 6-Piece Guardrails & 4-Step Corpus Hygiene Gate)**:
+  - **Topology ("1 Hub Infra Dict + N Physically Isolated Vertical Inspectors")**: Keep the hub memory index strictly focused on fleet infrastructure, governance, and cross-project decisions, while giving each major domain project its own physically isolated SQLite/vector `Inspector` sharing one lightweight local embedding daemon (`float32`).
+  - **4-Step Pre-Vectorization Corpus Hygiene Gate**: Before vectorizing any project corpus: (1) run a blind dual-model heterogeneous audit over engineering, experiment, operations, and logging docs; (2) let the project lead independently curate (`Keep / Refine / Add / Archive`) to strip academic bloat and speculative fluff; (3) seal clean SSOT docs (zero deletion of historical logs); (4) vectorize only the sealed SSOT.
+  - **Golden 6-Piece Runtime Guardrails**:
+    1. Enforce official asymmetric prefixes (`title: {title} | text: {text}` for documents; `task: search result | query: {query}` for queries).
+    2. Store L2-normalized vectors strictly in IEEE 754 `float32` (`<768f`) — **never** `fp16` quantization.
+    3. Normalize hyphenated identifiers before `FTS5 unicode61` tokenization (`EXP-L22 -> EXP_L22`), index CJK 2-grams alongside English terms, and fuse BM25 + dense cosine via `RRF(k=60)`.
+    4. Return **dual orthogonal pre-flight channels** (`ACTIVE` living rules vs `PRUNED / PITFALL` falsified dead-ends) side-by-side instead of a blended top-K list.
+    5. Bound remote portable-host embedding probes to `ConnectTimeout <= 3s` with seamless fallback to local `FTS5` + pure-function deterministic checklists, and open read-side SQLite connections strictly with `mode=ro` + `PRAGMA query_only=ON`.
+    6. Gate every vertical vector spec through a `0-Token` fail-closed policy validator before deployment.

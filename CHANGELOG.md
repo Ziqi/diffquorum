@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Asymmetric Embedding Vertical Vector Inspector Guardrails (`docs/PITFALLS_AND_FIXES.md` `## 42`)**: Documented clean-room Pitfall `#42` codifying the "1 Lightweight Hub Infra Dictionary + N Physically Isolated Per-Project Vertical Inspectors" topology, the mandatory 4-step pre-vectorization corpus hygiene gate (dual-model blind doc audit + project lead independent pragmatic curation), and the Golden 6-Piece `Gemma 2 Embedding` vertical inspector guardrails (asymmetric `title:/text:` vs `task: search result | query:` prefixes, strict `float32` banning `fp16`, `FTS5 unicode61` hyphen-ID normalization + CJK 2-gram + `RRF(k=60)`, `ACTIVE` vs `PRUNED / PITFALL` dual orthogonal channels, and `ConnectTimeout <= 3s` offline `FTS5` fallback + SQLite `mode=ro`/`PRAGMA query_only=ON`).
 - **Multilingual Full-Width Punctuation Approval Splitting & Cross-Host Mesh Dead-Letter Pitfall (`src/diffquorum/wake_gates.py`, `docs/PITFALLS_AND_FIXES.md` `## 41`)**: Added `LEADING_STANDALONE_APPROVAL_SPLIT_RE` on sentence `0` so leading standalone approvals followed by Chinese/English clause punctuation (`Approve，...`, `Approve；...`, `Approve: ...`, excluding `?`/`？`) parse cleanly alongside constructive follow-up questions while keeping partial-scope restrictions (`只批`/`仅限`/`如果`/`跳过`/`还要改吗？`) and revocations strictly fail-closed; documented Pitfall `#41` (cross-host mesh gatekeeper local bus wake bridge + index-0 anti-ping-pong silent tags).
 
 ## v0.3.0 (2026-11-29)
