@@ -3043,8 +3043,17 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
             is_explicit_approval_text("Approve. 但是这里还有一个部署漂移问题需要一并补齐。")
         )
         self.assertTrue(is_explicit_approval_text("approve 。完了以后再核对两个巡检状态"))
+        self.assertTrue(
+            is_explicit_approval_text("Approve，但有一个问题：为什么边缘节点没有权限呢？这个不存在风险吧？")
+        )
+        self.assertTrue(is_explicit_approval_text("Approve；顺便查一下网关日志。"))
+        self.assertTrue(is_explicit_approval_text("Approve, but why did the worker lack permissions?"))
         self.assertFalse(is_explicit_approval_text("Approve. 但是先别做。"))
         self.assertFalse(is_explicit_approval_text("Approve. 只批第1项。"))
+        self.assertFalse(is_explicit_approval_text("Approve，但只批第一项。"))
+        self.assertFalse(is_explicit_approval_text("Approve，如果测试过了再继续。"))
+        self.assertFalse(is_explicit_approval_text("Approve？这个还没确认吧"))
+        self.assertFalse(is_explicit_approval_text("Approve，是不是还要再改一下代码？"))
         self.assertFalse(is_explicit_approval_text("Approve. However, pause deployment until tomorrow."))
 
         # 2) Anti-doc-drift gate catches missing doc updates and undocumented pitfall IDs

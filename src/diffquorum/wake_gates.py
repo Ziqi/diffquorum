@@ -70,6 +70,11 @@ TRAILING_REST_APPROVAL_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 REMAINDER_APPROVAL_PREFIX_RE = re.compile(r"^(?:其他|其它|其余|剩下(?:的)?|剩余(?:的)?|余下(?:的)?)")
+LEADING_STANDALONE_APPROVAL_SPLIT_RE = re.compile(
+    r"^(approve(?:d)?|批准(?:执行)?|同意(?:执行)?|审批通过|审核通过|确认执行)"
+    r"\s*[，,。\.；;！!：:\n]\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
 SPLIT_PREFIX_NEGATION_RE = re.compile(
     r"(?:不(?!错)|别|勿|未(?:通过|批准|确认|同意|就绪|完成)|没(?:通过|批准|确认|同意|完)|"
     r"只(?:选|要|用|留|做|改)|仅(?:做|改|选|留|用)|暂缓|缓一缓|待定|有问题|先等等|再看看)",
@@ -81,8 +86,8 @@ NEGATED_OR_QUESTION_APPROVAL_RE = re.compile(
     re.IGNORECASE,
 )
 HARD_FOLLOWUP_RESTRICTION_RE = re.compile(
-    r"(?:\b(?:not|no|never|don'?t|do\s+not|no\s+need|disapprov\w*|unapprov\w*|cancel\w*|abort\w*|revoke\w*|except|unless|only|wait|hold|stop|pause|instead|skip|exclude)\b"
-    r"|不(?:同意|批准|准|予批准|(?:要|用|必|需)(?:再)?(?:执行|改|动|做|跑|继续|推进|弄|搞|了))|别|勿|免了|暂不|先不|暂缓|等等|等一下|慢着|算了|除非|除了|只改|只做|只批|只允许|只执行|仅批|仅限|仅做|先改|先做|跳过|拒绝|驳回)",
+    r"(?:\b(?:not|no|never|don'?t|do\s+not|no\s+need|disapprov\w*|unapprov\w*|cancel\w*|abort\w*|revoke\w*|except|unless|only|if|assuming|wait|hold|stop|pause|instead|skip|exclude)\b"
+    r"|不(?:同意|批准|准|予批准|(?:要|用|必|需)(?:再)?(?:执行|改|动|做|跑|继续|推进|弄|搞|了))|别|勿|免了|暂不|先不|暂缓|等等|等一下|慢着|算了|除非|除了|如果|假如|要是|要不|只改|只做|只批|只允许|只执行|仅批|仅限|仅做|先改|先做|改成|换成|跳过|拒绝|驳回|(?:还要|要不要)(?:再)?(?:改|做|动|跑|执行)[^。.!！;；\n]*[?？])",
     re.IGNORECASE,
 )
 BARE_CONTRAST_RE = re.compile(r"(?:\b(?:but|however)\b|但是|但|不过)", re.IGNORECASE)
@@ -264,10 +269,16 @@ def is_explicit_approval_text(text: str) -> bool:
     if not raw_sentences:
         return False
     sentences: list[str] = []
-    for sent in raw_sentences:
+    for raw_idx, sent in enumerate(raw_sentences):
         if not NEGATED_OR_QUESTION_APPROVAL_RE.search(sent) and EXPLICIT_APPROVAL_SENTENCE_RE.fullmatch(sent):
             sentences.append(sent)
             continue
+        if raw_idx == 0:
+            m_lead = LEADING_STANDALONE_APPROVAL_SPLIT_RE.fullmatch(sent)
+            if m_lead:
+                sentences.append(m_lead.group(1).strip())
+                sentences.append(m_lead.group(2).strip())
+                continue
         m_split = TRAILING_REST_APPROVAL_SPLIT_RE.fullmatch(sent)
         if m_split:
             prefix_clause = m_split.group(1).strip()
@@ -308,7 +319,7 @@ def is_explicit_approval_text(text: str) -> bool:
             return False
         if has_remainder_app and idx < first_idx and SPLIT_PREFIX_NEGATION_RE.search(sent):
             return False
-        if idx > first_idx and ("?" in sent or "？" in sent) and not POST_APPROVAL_CONFIRM_Q_RE.search(sent):
+        if idx > first_idx and ("?" in sent or "？" in sent) and not (is_post_confirm_q or is_post_standalone_critique):
             return False
     return True
 

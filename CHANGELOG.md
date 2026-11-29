@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **Multilingual Full-Width Punctuation Approval Splitting & Cross-Host Mesh Dead-Letter Pitfall (`src/diffquorum/wake_gates.py`, `docs/PITFALLS_AND_FIXES.md` `## 41`)**: Added `LEADING_STANDALONE_APPROVAL_SPLIT_RE` on sentence `0` so leading standalone approvals followed by Chinese/English clause punctuation (`Approve，...`, `Approve；...`, `Approve: ...`, excluding `?`/`？`) parse cleanly alongside constructive follow-up questions while keeping partial-scope restrictions (`只批`/`仅限`/`如果`/`跳过`/`还要改吗？`) and revocations strictly fail-closed; documented Pitfall `#41` (cross-host mesh gatekeeper local bus wake bridge + index-0 anti-ping-pong silent tags).
+
 ## v0.3.0 (2026-11-29)
 
 Major multi-agent governance, coordination topology & retrospective protocol release (zero third-party dependencies, Python 3.10+ stdlib only):
