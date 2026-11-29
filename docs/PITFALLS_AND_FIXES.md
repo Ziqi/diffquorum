@@ -298,3 +298,11 @@ Every guardrail in `diffquorum` came from a real failure mode hit while running 
 - **What broke**: Syncing only a seat's workspace directory and `brain/<UUID>/` folder onto a new workstation caused resumed sessions to lose state or open blank if the SQLite conversation store was omitted or copied mid-WAL-write.
 - **Root-cause fix (Four-Artifact Atomic Cutover Checklist)**:
   - Always (1) cleanly stop the source agent session, (2) verify the SQLite write-ahead log (`conversations/<UUID>.db-wal`) is `0` bytes (checkpoint complete), (3) sync all four trees (`workspace` preserving original birth path/symlink per `PF-001`, `brain/<UUID>/`, `conversations/<UUID>.db*`, and `annotations/<UUID>.pbtxt`), (4) register the UUID on the destination host, and (5) verify restored history via read-only `capture-pane` after relaunch.
+
+## 35. Avoid Cross-Domain Proxy Dispatchers on Multi-Project Hosts — Connect Directly to Per-Domain Leads
+
+- **What broke**: Adding a host-level cross-project proxy coordinator (`00-<host>-dispatcher`) on a secondary workstation hosting two or more unrelated business domains introduced an extra relay hop, blended incompatible domain contexts, and caused relayed summaries to leak stale or retired topics from unrelated lines.
+- **Root-cause fix (Direct Per-Domain Project-Lead Topology + Peer Equality + Release-Only Safety Gate)**:
+  - Reserve global coordination strictly for the top-level hub; on non-hub multi-project hosts, retire cross-domain proxy dispatchers (preserving their historical directories with zero deletion) and connect the hub and operator **directly** to each independent domain's dedicated lead seat.
+  - Keep daily engineering, research, and experimentation 100% peer-to-peer autonomous (coordinators synchronize state and prevent collisions rather than acting as administrative approval layers), reserving per-domain lead safety gates strictly for production releases, main-branch merges, and external publications.
+  - Update host-level daily brief collectors to exclude `retired` / `archived` seats and aggregate directly from active per-domain lead ledgers.
