@@ -3233,6 +3233,86 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
             p_rl = self.run_cli("retrospective", "list", "--ledger-dir", str(ldir))
             self.assertEqual(json.loads(p_rl.stdout.decode("utf-8"))["counts"]["total"], 2)
 
+    def test_evaluate_ticket_close_safety_anti_sweep_5_scenarios(self) -> None:
+        from diffquorum.wake_gates import evaluate_ticket_close_safety
+
+        # 1) Unread close rejected
+        r_unread = evaluate_ticket_close_safety(
+            title="Implement PLN-20261130-010 feature",
+            body="Actionable handoff",
+            current_status="PENDING",
+            first_seen_epoch=None,
+            now_epoch=100.0,
+            resolution_summary="Completed PLN-20261130-010",
+        )
+        self.assertFalse(r_unread["ok"])
+        self.assertIn("unread_ticket_close_rejected", r_unread["issues"])
+
+        # Invalid force_read_ack rejected
+        r_bad_ack = evaluate_ticket_close_safety(
+            title="Implement PLN-20261130-010 feature",
+            first_seen_epoch=None,
+            now_epoch=100.0,
+            force_read_ack="WrongAck",
+        )
+        self.assertFalse(r_bad_ack["ok"])
+        self.assertIn("invalid_force_read_ack", r_bad_ack["issues"])
+
+        # 2) <5s sweep on actionable PENDING ticket rejected
+        r_sweep = evaluate_ticket_close_safety(
+            title="Implement PLN-20261130-010 feature",
+            current_status="PENDING",
+            first_seen_epoch=98.0,
+            now_epoch=100.0,
+            resolution_summary="Completed PLN-20261130-010",
+        )
+        self.assertFalse(r_sweep["ok"])
+        self.assertIn("pending_actionable_anti_sweep_rejected", r_sweep["issues"])
+
+        # 3) Disjoint PLN IDs rejected even after IN_PROGRESS
+        r_pln = evaluate_ticket_close_safety(
+            title="Implement PLN-20261130-010 feature",
+            current_status="IN_PROGRESS",
+            history_statuses=("PENDING", "IN_PROGRESS"),
+            first_seen_epoch=50.0,
+            now_epoch=100.0,
+            resolution_summary="Completed PLN-20261130-012",
+        )
+        self.assertFalse(r_pln["ok"])
+        self.assertIn("disjoint_plan_id_mismatch", r_pln["issues"])
+
+        # 4) No-reply notice closes immediately once read
+        r_notice = evaluate_ticket_close_safety(
+            title="[INFO-SYNC] Status sync",
+            current_status="PENDING",
+            first_seen_epoch=99.9,
+            now_epoch=100.0,
+            resolution_summary="Read",
+        )
+        self.assertTrue(r_notice["ok"])
+        self.assertTrue(r_notice["is_no_reply_notice"])
+
+        # 5) Valid IN_PROGRESS actionable ticket with matching PLN passes
+        r_ok = evaluate_ticket_close_safety(
+            title="Implement PLN-20261130-010 feature",
+            current_status="IN_PROGRESS",
+            history_statuses=("PENDING", "IN_PROGRESS"),
+            first_seen_epoch=99.5,
+            now_epoch=100.0,
+            resolution_summary="Completed PLN-20261130-010 cleanly",
+        )
+        self.assertTrue(r_ok["ok"])
+        self.assertTrue(r_ok["entered_working_state"])
+
+        # Validation error branches
+        for bad_kw in (
+            {"now_epoch": True},
+            {"first_seen_epoch": float("nan")},
+            {"min_sweep_seconds": -1.0},
+        ):
+            with self.assertRaises(ValueError):
+                evaluate_ticket_close_safety(title="Test", **bad_kw)
+
 
 if __name__ == "__main__":
     unittest.main()

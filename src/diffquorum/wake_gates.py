@@ -993,3 +993,94 @@ def should_dedup_native_message_event(
                 if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0:
                     return raw_seq
     return None
+
+
+ANTI_SWEEP_NOTICE_TAGS: tuple[str, ...] = (
+    "【INFO-SYNC",
+    "【交卷免回】",
+    "【REPORT-NO-REPLY】",
+    "【TERMINAL-ACK】",
+    "【DIRECTIVE-ACK】",
+    "[INFO-SYNC]",
+    "[REPORT-NO-REPLY]",
+    "[TERMINAL-ACK]",
+    "[DIRECTIVE-ACK]",
+)
+ANTI_SWEEP_PLAN_ID_RE = re.compile(r"\bPLN-\d{8}-\d{3,}\b")
+DEFAULT_ANTI_SWEEP_MIN_SECONDS = 5.0
+
+
+def evaluate_ticket_close_safety(
+    *,
+    title: str,
+    body: str = "",
+    current_status: str = "PENDING",
+    history_statuses: Sequence[str] = (),
+    first_seen_epoch: float | None = None,
+    now_epoch: float = 0.0,
+    resolution_summary: str = "",
+    force_read_ack: str = "",
+    min_sweep_seconds: float = DEFAULT_ANTI_SWEEP_MIN_SECONDS,
+) -> dict[str, Any]:
+    """
+    Deterministic 3-gate anti-sweep validator preventing cleanup loops from blindly closing
+    unread or unrelated `PENDING` tickets:
+      1. `unread_ticket_close_rejected`: `first_seen_epoch` is `None` (never read via `inbox`)
+         and `force_read_ack` does not match the leading 8 characters of `title`.
+      2. `disjoint_plan_id_mismatch`: actionable ticket `PLN-YYYYMMDD-NNN` tokens and
+         `resolution_summary` `PLN-YYYYMMDD-NNN` tokens are both non-empty and disjoint.
+      3. `pending_actionable_anti_sweep_rejected`: actionable ticket never entered
+         `IN_PROGRESS`/`WAITING_REVIEW` and `now_epoch - first_seen_epoch < min_sweep_seconds`.
+    """
+    if isinstance(now_epoch, bool) or not isinstance(now_epoch, (int, float)) or not math.isfinite(float(now_epoch)):
+        raise ValueError("now_epoch must be a finite number")
+    if first_seen_epoch is not None and (
+        isinstance(first_seen_epoch, bool)
+        or not isinstance(first_seen_epoch, (int, float))
+        or not math.isfinite(float(first_seen_epoch))
+    ):
+        raise ValueError("first_seen_epoch must be None or a finite number")
+    if (
+        isinstance(min_sweep_seconds, bool)
+        or not isinstance(min_sweep_seconds, (int, float))
+        or not math.isfinite(float(min_sweep_seconds))
+        or float(min_sweep_seconds) < 0.0
+    ):
+        raise ValueError("min_sweep_seconds must be a finite non-negative number")
+
+    clean_title = str(title or "").strip()
+    raw_body = str(body or "")
+    first_body_line = next((ln.strip() for ln in raw_body.splitlines() if ln.strip()), "")
+    is_notice = any(tag.upper() in f"{clean_title}\n{first_body_line}".upper() for tag in ANTI_SWEEP_NOTICE_TAGS)
+
+    cur_u = str(current_status or "PENDING").strip().upper()
+    entered_working = cur_u in {"IN_PROGRESS", "WAITING_REVIEW"} or any(
+        str(st or "").strip().upper() in {"IN_PROGRESS", "WAITING_REVIEW"} for st in (history_statuses or ())
+    )
+
+    raw_ack = str(force_read_ack or "").strip()
+    expected_ack = clean_title[:8]
+    has_valid_ack = bool(raw_ack and expected_ack and raw_ack == expected_ack)
+
+    issues: list[str] = []
+    if raw_ack and not has_valid_ack:
+        issues.append("invalid_force_read_ack")
+    if first_seen_epoch is None and not has_valid_ack:
+        issues.append("unread_ticket_close_rejected")
+
+    if not is_notice:
+        t_plns = set(ANTI_SWEEP_PLAN_ID_RE.findall(f"{clean_title}\n{raw_body}"))
+        s_plns = set(ANTI_SWEEP_PLAN_ID_RE.findall(str(resolution_summary or "")))
+        if t_plns and s_plns and t_plns.isdisjoint(s_plns):
+            issues.append("disjoint_plan_id_mismatch")
+        if first_seen_epoch is not None and not entered_working and not has_valid_ack:
+            elapsed = float(now_epoch) - float(first_seen_epoch)
+            if elapsed < float(min_sweep_seconds):
+                issues.append("pending_actionable_anti_sweep_rejected")
+
+    return {
+        "ok": len(issues) == 0,
+        "is_no_reply_notice": is_notice,
+        "entered_working_state": entered_working,
+        "issues": issues,
+    }
