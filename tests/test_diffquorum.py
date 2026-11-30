@@ -3313,6 +3313,200 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evaluate_ticket_close_safety(title="Test", **bad_kw)
 
+    def test_v040_deck_topologies_pipeline_wake_and_doctor_comms(self) -> None:
+        import fcntl as _fcntl
+        import os
+        from diffquorum.deck_topologies import (
+            CANONICAL_7_DECK_FAMILIES,
+            VALID_DECK_TOPOLOGIES,
+            audit_foundry_workspace_purity,
+            build_default_deck_manifest,
+            compute_deck_manifest_sha256,
+            evaluate_pipeline_handoff,
+            validate_deck_manifest,
+            validate_foundry_gpu_lease,
+        )
+        from diffquorum.wake_gates import probe_watcher_daemon_provenance
+
+        self.assertEqual(len(CANONICAL_7_DECK_FAMILIES), 7)
+        self.assertEqual(len(VALID_DECK_TOPOLOGIES), 8)
+
+        with tempfile.TemporaryDirectory() as td:
+            troot = pathlib.Path(td)
+            # 1) All 8 topologies + multi-deck bundle pass SHA-256 verification & CLI deck-check
+            cases = [
+                ("squad", "prod-squad", "ProductSquad", "alpha-lead", ["alpha-fe", "alpha-be"]),
+                ("hub_spoke", "suite-hub", "SuiteHub", "hub-lead", ["spoke-a", "spoke-b"]),
+                ("pipeline", "etl-pipe", "ETLPipe", "stage-1", ["stage-2", "stage-3"]),
+                ("foundry", "model-foundry", "ModelFoundry", "foundry-lead", ["foundry-train"]),
+                ("overwatch", "fleet-watch", "FleetWatch", "watch-lead", []),
+                ("solo", "solo-bench", "SoloBench", "solo-craft", []),
+                ("red_blue", "twin-arena", "TwinArena", "gen-red", ["crit-blue"]),
+                ("vault", "cold-vault", "ColdVault", "sentinel-vault", []),
+            ]
+            built: list[dict] = []
+            for topo, did, dlbl, lead, members in cases:
+                m = build_default_deck_manifest(
+                    topology=topo,
+                    deck_id=did,
+                    deck_label=dlbl,
+                    lead_seat=lead,
+                    member_seats=members,
+                )
+                self.assertTrue(validate_deck_manifest(m, verify_sha256=True, check_filesystem=False)["ok"])
+                built.append(m)
+
+            bundle = {
+                "schema_version": "0.4.0",
+                "bundle_id": "twin-and-vault",
+                "family": "red_blue_vault",
+                "decks": [built[-2], built[-1]],
+            }
+            bundle["manifest_sha256"] = compute_deck_manifest_sha256(bundle)
+            bpath = troot / "bundle.json"
+            bpath.write_text(json.dumps(bundle), encoding="utf-8")
+            r_dk = self.run_cli("deck-check", "--manifest", str(bpath), "--verify-sha256")
+            self.assertEqual(r_dk.returncode, 0, r_dk.stdout)
+
+            # Tampered SHA-256 fails closed
+            bad_m = dict(built[0], deck_label="Tampered")
+            self.assertFalse(validate_deck_manifest(bad_m, verify_sha256=True)["ok"])
+
+            # 2) Foundry commercial Web/SaaS impurity detection & monotonic GPU lease
+            self.assertFalse(audit_foundry_workspace_purity("")["ok"])
+            self.assertFalse(audit_foundry_workspace_purity(troot / "missing_foundry_dir")["ok"])
+            dangling_ws = troot / "dangling_foundry_link"
+            dangling_ws.symlink_to(troot / "nonexistent_target")
+            self.assertFalse(audit_foundry_workspace_purity(dangling_ws)["ok"])
+
+            f_ws = troot / "foundry_ws"
+            f_ws.mkdir()
+            (f_ws / "next.config.mjs").write_text("export default {}\n", encoding="utf-8")
+            (f_ws / "package.json").write_text(json.dumps({"dependencies": [], "devDependencies": {"next": "15.0.0", "stripe": "16.0.0"}}), encoding="utf-8")
+            pur = audit_foundry_workspace_purity(f_ws)
+            self.assertFalse(pur["ok"])
+            self.assertEqual(len(pur["violations"]), 3)
+
+            f_ws_sym = troot / "foundry_ws_sym"
+            f_ws_sym.mkdir()
+            ext_pkg = troot / "external_pkg.json"
+            ext_pkg.write_text("{}", encoding="utf-8")
+            (f_ws_sym / "package.json").symlink_to(ext_pkg)
+            pur_sym = audit_foundry_workspace_purity(f_ws_sym)
+            self.assertFalse(pur_sym["ok"])
+            self.assertTrue(any("symlinked_foundry_package_json" in v for v in pur_sym["violations"]))
+
+            self.assertTrue(validate_foundry_gpu_lease({"holder_seat": "foundry-train", "lease_epoch": 3, "expires_at_epoch": 500.0}, now_epoch=100.0, previous_lease_epoch=2)["ok"])
+            self.assertFalse(validate_foundry_gpu_lease({"holder_seat": "foundry-train", "lease_epoch": 2, "expires_at_epoch": 500.0}, now_epoch=100.0, previous_lease_epoch=2)["ok"])
+            for nonfinite in (float("nan"), float("inf"), float("-inf")):
+                nf_res = validate_foundry_gpu_lease({"holder_seat": "foundry-train", "lease_epoch": 3, "expires_at_epoch": nonfinite}, now_epoch=100.0, previous_lease_epoch=2)
+                self.assertFalse(nf_res["ok"])
+                self.assertIn("missing_or_nonfinite_gpu_lease_expiry", nf_res["issues"])
+                with self.assertRaises(ValueError):
+                    validate_foundry_gpu_lease({"holder_seat": "foundry-train", "lease_epoch": 3, "expires_at_epoch": 500.0}, now_epoch=nonfinite, previous_lease_epoch=2)
+
+            # 3) Pipeline DAG stage relay & 1-hop bounce + CLI pipeline-check
+            sha_ok = "b" * 64
+            self.assertTrue(evaluate_pipeline_handoff(stages=["s1", "s2", "s3"], from_seat="s1", to_seat="s2", direction="forward", artifact_sha256=sha_ok)["ok"])
+            padded_replay = evaluate_pipeline_handoff(
+                stages=["s1", "s2", "s3"],
+                from_seat="s1",
+                to_seat="s2",
+                direction="forward",
+                artifact_sha256=f"  {sha_ok.upper()}\n",
+                seen_stage_shas={sha_ok},
+            )
+            self.assertFalse(padded_replay["ok"])
+            self.assertIn("duplicate_stale_artifact_sha256_replay", padded_replay["issues"])
+            self.assertFalse(evaluate_pipeline_handoff(stages=["s1", "s2", "s3"], from_seat="s1", to_seat="s3", direction="forward", artifact_sha256=sha_ok)["ok"])
+            self.assertFalse(evaluate_pipeline_handoff(stages=["s1", "s2", "s3"], from_seat="s1", to_seat="s0", direction="bounce", bounce_count=1)["ok"])
+            self.assertTrue(evaluate_pipeline_handoff(stages=["s1", "s2", "s3"], from_seat="s2", to_seat="s1", direction="bounce", bounce_count=2, max_bounce_count=3)["ok"])
+            self.assertFalse(evaluate_pipeline_handoff(stages=["s1", "s2", "s3"], from_seat="s2", to_seat="s1", direction="bounce", bounce_count=4, max_bounce_count=3)["ok"])
+            self.assertFalse(evaluate_pipeline_handoff(stages=["s1", "s2", "s3"], from_seat="s2", to_seat="s1", direction="bounce", bounce_count=1, max_bounce_count=0)["ok"])
+            self.assertFalse(evaluate_pipeline_handoff(stages=["s1", "s2", "s3"], from_seat="s2", to_seat="s1", direction="bounce", bounce_count=1, max_bounce_count=True)["ok"])
+            r_pl = self.run_cli("pipeline-check", "--stages", "s1,s2,s3", "--from-seat", "s1", "--to-seat", "s2", "--direction", "forward", "--artifact-sha256", sha_ok)
+            self.assertEqual(r_pl.returncode, 0, r_pl.stdout)
+
+            # 4) dispatch --wake writes <400B wake envelope & .wake.json marker
+            ws = troot / "dq_ws"
+            self.assertEqual(self.run_cli("init", "--root", str(ws)).returncode, 0)
+            r_dp = self.run_cli("dispatch", "--root", str(ws), "--from", "lead", "--to", "builder", "--summary", "Fast wake task", "--wake")
+            self.assertEqual(r_dp.returncode, 0, r_dp.stdout)
+            dp_doc = json.loads(r_dp.stdout.decode("utf-8"))
+            self.assertTrue(dp_doc["wake_requested"])
+            self.assertLess(dp_doc["pointer_bytes"], 400)
+            self.assertTrue((ws / ".diffquorum" / "inbox" / "builder.wake.json").is_file())
+
+            # 5) Live daemon provenance gate (doctor-comms): symlink to canonical script passes; unlinked file fails closed
+            canon_watcher = troot / "canonical_watcher.py"
+            canon_watcher.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            sym_watcher = troot / "edge-bus-watcher"
+            sym_watcher.symlink_to(canon_watcher)
+            rogue_watcher = troot / "legacy_watcher.py"
+            rogue_watcher.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            lock_p = troot / "watcher.lock"
+            state_p = troot / "watcher_state.json"
+            state_p.write_text(json.dumps({"heartbeat_epoch": 990.0, "native_event_cursor_seq": 42}), encoding="utf-8")
+
+            lfd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                _fcntl.flock(lfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                os.write(lfd, json.dumps({"pid": os.getpid(), "script_realpath": os.path.realpath(str(canon_watcher))}).encode("utf-8"))
+
+                ok_res = probe_watcher_daemon_provenance(
+                    lock_path=lock_p,
+                    state_path=state_p,
+                    trusted_script_paths=[canon_watcher],
+                    now_ts=1000.0,
+                    ps_cmdline_resolver=lambda _pid: f"python3 {sym_watcher}",
+                )
+                self.assertTrue(ok_res["ok"], ok_res)
+
+                bad_res = probe_watcher_daemon_provenance(
+                    lock_path=lock_p,
+                    state_path=state_p,
+                    trusted_script_paths=[canon_watcher],
+                    now_ts=1000.0,
+                    ps_cmdline_resolver=lambda _pid: f"python3 {rogue_watcher}",
+                )
+                self.assertFalse(bad_res["ok"])
+                self.assertTrue(any("rogue_or_unlinked_watcher_script" in x for x in bad_res["issues"]))
+
+                # Never trust self-attested lockfile script_realpath if live argv cannot be read
+                unverified_res = probe_watcher_daemon_provenance(
+                    lock_path=lock_p,
+                    state_path=state_p,
+                    trusted_script_paths=[canon_watcher],
+                    now_ts=1000.0,
+                    ps_cmdline_resolver=lambda _pid: "",
+                )
+                self.assertFalse(unverified_res["ok"])
+                self.assertFalse(unverified_res["canonical_watcher_verified"])
+
+                # Reject IEEE 754 NaN heartbeat_epoch and non-finite now_ts
+                nan_state_p = troot / "watcher_state_nan.json"
+                nan_state_p.write_text('{"heartbeat_epoch": NaN, "native_event_cursor_seq": 42}', encoding="utf-8")
+                nan_res = probe_watcher_daemon_provenance(
+                    lock_path=lock_p,
+                    state_path=nan_state_p,
+                    trusted_script_paths=[canon_watcher],
+                    now_ts=1000.0,
+                    ps_cmdline_resolver=lambda _pid: f"python3 {sym_watcher}",
+                )
+                self.assertFalse(nan_res["ok"])
+                self.assertIn("missing_or_nonfinite_heartbeat_epoch", nan_res["issues"])
+                with self.assertRaises(ValueError):
+                    probe_watcher_daemon_provenance(
+                        lock_path=lock_p,
+                        state_path=state_p,
+                        trusted_script_paths=[canon_watcher],
+                        now_ts=float("inf"),
+                        ps_cmdline_resolver=lambda _pid: f"python3 {sym_watcher}",
+                    )
+            finally:
+                _fcntl.flock(lfd, _fcntl.LOCK_UN)
+                os.close(lfd)
+
 
 if __name__ == "__main__":
     unittest.main()

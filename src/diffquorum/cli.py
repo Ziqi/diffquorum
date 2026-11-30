@@ -61,7 +61,17 @@ from .policy import (
     validate_mm_autopsy_packet,
     validate_scoped_handoff,
 )
-from .wake_gates import evaluate_six_gates, is_explicit_approval_text, revocation_applies_to_scope
+from .deck_topologies import (
+    VALID_DECK_TOPOLOGIES,
+    evaluate_pipeline_handoff,
+    validate_deck_manifest,
+)
+from .wake_gates import (
+    evaluate_six_gates,
+    is_explicit_approval_text,
+    probe_watcher_daemon_provenance,
+    revocation_applies_to_scope,
+)
 
 
 def _out(obj: Any) -> None:
@@ -107,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
         p_dp.add_argument("--event-id", default="")
         p_dp.add_argument("--in-reply-to", default="")
         p_dp.add_argument("--strict-envelope", action="store_true")
+        p_dp.add_argument("--wake", action="store_true", help="Mark pointer & inbox wake marker for zero-grace idle wakeup")
         p_dp.add_argument("--print-ssh-cmd", default="")
 
     # 4. ack
@@ -414,6 +425,28 @@ def main(argv: list[str] | None = None) -> int:
     p_ret_ls.add_argument("--ledger-dir", required=True)
     p_ret_ls.add_argument("--limit", type=int, default=20)
 
+    # 16. v0.4.0 Declarative Deck Topologies & Live Comms Provenance Gate (deck-check, pipeline-check, doctor-comms)
+    p_dk = sub.add_parser("deck-check", help=f"校验声明式甲板清单 DECK_MANIFEST.json ({VALID_DECK_TOPOLOGIES})", allow_abbrev=False)
+    p_dk.add_argument("--manifest", required=True)
+    p_dk.add_argument("--verify-sha256", action="store_true", default=True)
+    p_dk.add_argument("--skip-fs", action="store_true")
+
+    p_plc = sub.add_parser("pipeline-check", help="校验有向流水线 Stage i -> i+1 SHA-256 交棒与 1 跳打回", allow_abbrev=False)
+    p_plc.add_argument("--stage", action="append", default=[])
+    p_plc.add_argument("--stages", default="")
+    p_plc.add_argument("--from", "--from-seat", dest="from_seat", required=True)
+    p_plc.add_argument("--to", "--to-seat", dest="to_seat", default="")
+    p_plc.add_argument("--direction", required=True, choices=("forward", "bounce"))
+    p_plc.add_argument("--artifact-sha256", default="")
+    p_plc.add_argument("--bounce-count", type=int, default=0)
+    p_plc.add_argument("--max-bounce-count", type=int, default=3)
+
+    p_dc = sub.add_parser("doctor-comms", help="校验唤醒守护进程锁、脚本 realpath 同源性与游标心跳健康度", allow_abbrev=False)
+    p_dc.add_argument("--lock-file", required=True)
+    p_dc.add_argument("--state-file", required=True)
+    p_dc.add_argument("--trusted-script", action="append", required=True)
+    p_dc.add_argument("--max-heartbeat-age", type=float, default=30.0)
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "init":
@@ -464,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
                     event_id=args.event_id,
                     in_reply_to=args.in_reply_to,
                     strict_envelope=args.strict_envelope,
+                    wake=args.wake,
                 )
             )
             return 0
@@ -904,6 +938,36 @@ def main(argv: list[str] | None = None) -> int:
             if args.retro_action == "list":
                 _out(list_decision_retrospectives(ldir, limit=args.limit))
                 return 0
+
+        if args.cmd == "deck-check":
+            mdoc, _sha = _read_json_nofollow_bounded(args.manifest)
+            rep = validate_deck_manifest(mdoc, verify_sha256=bool(args.verify_sha256), check_filesystem=not args.skip_fs)
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "pipeline-check":
+            stage_list = [s.strip() for s in args.stages.split(",") if s.strip()] if args.stages else list(args.stage or [])
+            rep = evaluate_pipeline_handoff(
+                stages=stage_list,
+                from_seat=args.from_seat,
+                to_seat=args.to_seat,
+                direction=args.direction,
+                artifact_sha256=args.artifact_sha256,
+                bounce_count=args.bounce_count,
+                max_bounce_count=args.max_bounce_count,
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "doctor-comms":
+            rep = probe_watcher_daemon_provenance(
+                lock_path=args.lock_file,
+                state_path=args.state_file,
+                trusted_script_paths=args.trusted_script,
+                max_heartbeat_age_sec=args.max_heartbeat_age,
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
     except Exception as exc:
         _out({"ok": False, "error": str(exc)})
         return 2

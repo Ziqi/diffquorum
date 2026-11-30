@@ -5,10 +5,17 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
 import math
+import os
+import pathlib
 import re
+import shlex
+import stat
+import subprocess
 import time
-from typing import Any
+from typing import Any, Callable, Sequence
 
 WAKE_TOKEN = "[BUS-WAKE]"
 MIN_CLIENT_IDLE_SECONDS = 15.0
@@ -460,6 +467,8 @@ def is_cold_interrupted_idle(
 
 def evaluate_six_gates(snapshot: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
     """Evaluates all 6 fail-closed wakeup safety gates against a pane + transcript snapshot."""
+    if now_ts is not None and (isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(float(now_ts))):
+        raise ValueError("now_ts must be None or a finite number")
     now_ep = time.time() if now_ts is None else float(now_ts)
     msg_text = str(snapshot.get("msg_text") or "")
     msg_status = str(snapshot.get("msg_status") or "PENDING").upper()
@@ -589,6 +598,8 @@ def apply_wake_attempt(
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Records wake outcome idempotently; emits exact BSpace rollback keys if Enter fails."""
+    if now_ts is not None and (isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(float(now_ts))):
+        raise ValueError("now_ts must be None or a finite number")
     now_ep = time.time() if now_ts is None else float(now_ts)
     messages = state.setdefault("messages", {})
     seat_wakes = state.setdefault("seat_wakes", {})
@@ -825,6 +836,8 @@ def scan_native_message_events_cursor(
     if isinstance(max_age_sec, bool) or not isinstance(max_age_sec, (int, float)) or not math.isfinite(float(max_age_sec)) or float(max_age_sec) <= 0.0:
         raise ValueError("max_age_sec must be a finite positive number")
 
+    if now_ts is not None and (isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(float(now_ts))):
+        raise ValueError("now_ts must be None or a finite number")
     now_ep = time.time() if now_ts is None else float(now_ts)
     base_cursor = max(0, int(cursor_seq))
     known_seats = set(seat_registry.keys()) if isinstance(seat_registry, dict) else {str(s) for s in seat_registry}
@@ -1082,5 +1095,179 @@ def evaluate_ticket_close_safety(
         "ok": len(issues) == 0,
         "is_no_reply_notice": is_notice,
         "entered_working_state": entered_working,
+        "issues": issues,
+    }
+
+
+def _extract_watcher_script_token(cmdline: str) -> str:
+    try:
+        tokens = shlex.split(cmdline, posix=True)
+    except ValueError:
+        tokens = cmdline.split()
+    for tok in tokens:
+        if tok.startswith("-"):
+            continue
+        bname = os.path.basename(tok)
+        if tok.endswith(".py") or "watcher" in bname:
+            return tok
+    return ""
+
+
+def probe_watcher_daemon_provenance(
+    *,
+    lock_path: str | pathlib.Path,
+    state_path: str | pathlib.Path,
+    trusted_script_paths: Sequence[str | pathlib.Path],
+    max_heartbeat_age_sec: float = 30.0,
+    now_ts: float | None = None,
+    ps_cmdline_resolver: Callable[[int], str] | None = None,
+) -> dict[str, Any]:
+    """
+    Live wakeup-daemon provenance & cursor health gate (`doctor-comms`):
+      1. Verifies `lock_path` (`O_NOFOLLOW`) is actively held via `fcntl.flock(LOCK_SH | LOCK_NB)`.
+      2. Verifies lock-holder `pid` process argv resolves (`os.path.samefile` / `os.path.realpath`)
+         to one of `trusted_script_paths` (catching unlinked/hand-rolled legacy watcher scripts).
+      3. Verifies `state_path` (`O_NOFOLLOW`) has `heartbeat_epoch` within `max_heartbeat_age_sec`
+         and an online integer `native_event_cursor_seq >= 0`.
+    """
+    if (
+        isinstance(max_heartbeat_age_sec, bool)
+        or not isinstance(max_heartbeat_age_sec, (int, float))
+        or not math.isfinite(float(max_heartbeat_age_sec))
+        or float(max_heartbeat_age_sec) <= 0.0
+    ):
+        raise ValueError("max_heartbeat_age_sec must be a finite positive number")
+
+    lock_file = pathlib.Path(lock_path).expanduser()
+    state_file = pathlib.Path(state_path).expanduser()
+    trusted_list = [pathlib.Path(p).expanduser() for p in (trusted_script_paths or ()) if str(p).strip()]
+    if not trusted_list:
+        raise ValueError("trusted_script_paths must contain at least one canonical watcher script path")
+    trusted_existing = [p for p in trusted_list if p.exists()]
+    trusted_reals = {os.path.realpath(str(p)) for p in trusted_list}
+
+    if now_ts is not None and (isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(float(now_ts))):
+        raise ValueError("now_ts must be None or a finite number")
+    now_ep = time.time() if now_ts is None else float(now_ts)
+    issues: list[str] = []
+    running = False
+    holder_meta: dict[str, Any] = {}
+
+    if lock_file.is_symlink():
+        issues.append("symlinked_watcher_lock")
+    elif not lock_file.exists():
+        issues.append("watcher_lock_missing")
+    else:
+        try:
+            fd = os.open(str(lock_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                issues.append("watcher_lock_not_held")
+            except BlockingIOError:
+                running = True
+                raw = os.pread(fd, 4096, 0).decode("utf-8", errors="replace").strip()
+                if raw.startswith("{"):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        holder_meta = parsed
+            finally:
+                os.close(fd)
+        except Exception as exc:
+            issues.append(f"watcher_lock_probe_error:{exc}")
+
+    pid = holder_meta.get("pid")
+    proc_cmdline = ""
+    proc_script_real = ""
+    canonical_match = False
+    if running:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+            issues.append(f"invalid_watcher_pid:{pid!r}")
+        else:
+            if ps_cmdline_resolver is not None:
+                proc_cmdline = ps_cmdline_resolver(pid)
+            else:
+                try:
+                    p = subprocess.run(
+                        ["/bin/ps", "-p", str(pid), "-o", "command="],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    if p.returncode == 0:
+                        proc_cmdline = (p.stdout or "").strip()
+                except PermissionError:
+                    issues.append("ps_probe_permission_denied")
+                except Exception as exc:
+                    issues.append(f"ps_probe_error:{exc}")
+
+            if not proc_cmdline:
+                issues.append(f"watcher_pid_not_running:{pid}")
+            else:
+                tok = _extract_watcher_script_token(proc_cmdline)
+                if not tok:
+                    issues.append(f"watcher_script_token_not_found:{proc_cmdline[:120]}")
+                else:
+                    tok_exp = os.path.expanduser(tok)
+                    proc_script_real = os.path.realpath(tok_exp)
+                    if os.path.exists(tok_exp):
+                        for tp in trusted_existing:
+                            try:
+                                if os.path.samefile(tok_exp, str(tp)):
+                                    canonical_match = True
+                                    break
+                            except OSError:
+                                continue
+                    if not canonical_match and proc_script_real in trusted_reals:
+                        canonical_match = True
+                    if not canonical_match:
+                        issues.append(f"rogue_or_unlinked_watcher_script:{proc_script_real}")
+
+    hb_age: float | None = None
+    cursor_online = False
+    cursor_seq: int | None = None
+    if state_file.is_symlink():
+        issues.append("symlinked_watcher_state")
+    elif not state_file.exists():
+        issues.append("watcher_state_missing")
+    else:
+        try:
+            sfd = os.open(str(state_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(sfd, "rb") as sf:
+                st = os.fstat(sf.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+                    issues.append("invalid_watcher_state_file")
+                else:
+                    sdoc = json.loads(sf.read().decode("utf-8"))
+                    if not isinstance(sdoc, dict):
+                        issues.append("malformed_watcher_state_json")
+                    else:
+                        hb_ep = sdoc.get("heartbeat_epoch")
+                        if isinstance(hb_ep, (int, float)) and not isinstance(hb_ep, bool) and math.isfinite(float(hb_ep)):
+                            hb_age = round(now_ep - float(hb_ep), 2)
+                            if hb_age > float(max_heartbeat_age_sec) or hb_age < -5.0:
+                                issues.append(f"stale_watcher_heartbeat:{hb_age}s>{max_heartbeat_age_sec}s")
+                        else:
+                            issues.append("missing_or_nonfinite_heartbeat_epoch")
+                        raw_cur = sdoc.get("native_event_cursor_seq")
+                        if isinstance(raw_cur, int) and not isinstance(raw_cur, bool) and raw_cur >= 0:
+                            cursor_online = True
+                            cursor_seq = int(raw_cur)
+                        else:
+                            issues.append("missing_native_event_cursor_seq")
+        except Exception as exc:
+            issues.append(f"watcher_state_read_error:{exc}")
+
+    return {
+        "ok": running and canonical_match and cursor_online and len(issues) == 0,
+        "running": running,
+        "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+        "proc_script_realpath": proc_script_real,
+        "canonical_watcher_verified": canonical_match,
+        "heartbeat_age_sec": hb_age,
+        "native_event_cursor_online": cursor_online,
+        "native_event_cursor_seq": cursor_seq,
         "issues": issues,
     }

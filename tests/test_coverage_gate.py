@@ -32,6 +32,7 @@ TARGET_FILES = (
     (SRC_DIR / "diffquorum" / "ops.py").resolve(),
     (SRC_DIR / "diffquorum" / "plan_lock.py").resolve(),
     (SRC_DIR / "diffquorum" / "policy.py").resolve(),
+    (SRC_DIR / "diffquorum" / "deck_topologies.py").resolve(),
     (SRC_DIR / "diffquorum" / "cli.py").resolve(),
 )
 
@@ -1141,6 +1142,109 @@ def exercise_suite(temp_root: pathlib.Path) -> None:
     ):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             assert cli.main(argv) == 0
+
+    # Exercise v0.4.0 deck_topologies, dispatch --wake, ticket anti-sweep & doctor-comms
+    import fcntl as _fcntl
+    import os as _os
+    from diffquorum import deck_topologies as dt_mod
+
+    f_cov_ws = temp_root / "foundry_cov"
+    f_cov_ws.mkdir()
+    all_built = []
+    for topo, did, lead, members in (
+        ("squad", "d-squad", "s-lead", ["s-fe", "s-be"]),
+        ("hub_spoke", "d-hub", "h-lead", ["h-a", "h-b"]),
+        ("pipeline", "d-pipe", "p-1", ["p-2", "p-3"]),
+        ("foundry", "d-foundry", "f-lead", ["f-train"]),
+        ("overwatch", "d-watch", "o-lead", []),
+        ("solo", "d-solo", "solo-1", []),
+        ("red_blue", "d-rb", "gen-1", ["crit-1"]),
+        ("vault", "d-vault", "vault-1", []),
+    ):
+        dm = dt_mod.build_default_deck_manifest(
+            topology=topo,
+            deck_id=did,
+            deck_label=did,
+            lead_seat=lead,
+            member_seats=members,
+            workspace_root=str(f_cov_ws) if topo == "foundry" else "",
+        )
+        assert dt_mod.validate_deck_manifest(dm, verify_sha256=True)["ok"] is True
+        all_built.append(dm)
+
+    try:
+        dt_mod.get_deck_topology_spec("unknown_topo")
+    except ValueError:
+        pass
+    assert dt_mod.validate_deck_manifest("bad")["ok"] is False
+    assert dt_mod.validate_deck_manifest({"decks": [], "extra": 1})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "!", "topology": "bad", "extra": 1})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "bad-sq", "topology": "squad", "seats": []})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "bad-sq2", "topology": "squad", "lead_seat": "ghost", "seats": ["a!", "a!"]})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "bad-hs", "topology": "hub_spoke", "seats": ["h1", "h2"]})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "bad-pl", "topology": "pipeline", "seats": ["p1", "p2"], "stages": ["p2", "p1"], "max_bounce_count": 99})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "bad-ow", "topology": "overwatch", "seats": ["o1"]})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "bad-sl", "topology": "solo", "seats": ["s1"], "external_egress_allowed": False})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "bad-rb", "topology": "red_blue", "seats": ["g1", "c1"]})["ok"] is False
+    assert dt_mod.validate_deck_manifest({"deck_id": "bad-vt", "topology": "vault", "seats": ["v1"]})["ok"] is False
+    (f_cov_ws / "next.config.js").write_text("", encoding="utf-8")
+    (f_cov_ws / "package.json").write_text(json.dumps({"dependencies": [], "devDependencies": {"next": "15.0.0"}}), encoding="utf-8")
+    assert dt_mod.validate_deck_manifest(all_built[3], verify_sha256=True, check_filesystem=True)["ok"] is False
+    (f_cov_ws / "package.json").unlink()
+    (f_cov_ws / "package.json").symlink_to(f_cov_ws / "next.config.js")
+    assert dt_mod.audit_foundry_workspace_purity(f_cov_ws)["ok"] is False
+    assert dt_mod.audit_foundry_workspace_purity(temp_root / "nonexistent_foundry")["ok"] is False
+    assert dt_mod.audit_foundry_workspace_purity("")["ok"] is False
+    assert dt_mod.validate_foundry_gpu_lease({"holder_seat": "!", "lease_epoch": 0, "expires_at_epoch": float("nan")}, now_epoch=10.0)["ok"] is False
+    assert dt_mod.validate_foundry_gpu_lease({"holder_seat": "f-train", "lease_epoch": 2, "expires_at_epoch": 5.0}, now_epoch=10.0, previous_lease_epoch=1)["expired"] is True
+
+    sha_c = "c" * 64
+    assert dt_mod.evaluate_pipeline_handoff(stages=["s1"], from_seat="s1", to_seat="s2", direction="forward")["ok"] is False
+    assert dt_mod.evaluate_pipeline_handoff(stages=["s1", "s2"], from_seat="x", to_seat="s2", direction="forward")["ok"] is False
+    assert dt_mod.evaluate_pipeline_handoff(stages=["s1", "s2"], from_seat="s2", to_seat="s1", direction="forward", artifact_sha256="bad")["ok"] is False
+    assert dt_mod.evaluate_pipeline_handoff(stages=["s1", "s2"], from_seat="s1", to_seat="s2", direction="forward", artifact_sha256=f" {sha_c.upper()} ", seen_stage_shas={sha_c})["ok"] is False
+    assert dt_mod.evaluate_pipeline_handoff(stages=["s1", "s2"], from_seat="s1", to_seat="s0", direction="bounce", bounce_count=0)["ok"] is False
+    assert dt_mod.evaluate_pipeline_handoff(stages=["s1", "s2"], from_seat="s2", to_seat="s1", direction="bounce", bounce_count=1, max_bounce_count=0)["ok"] is False
+    assert dt_mod.evaluate_pipeline_handoff(stages=["s1", "s2", "s3"], from_seat="s3", to_seat="s1", direction="bounce", bounce_count=5, max_bounce_count=3)["ok"] is False
+    assert dt_mod.evaluate_pipeline_handoff(stages=["s1", "s2"], from_seat="s1", to_seat="s2", direction="sideways")["ok"] is False
+
+    bundle_cov = {"schema_version": "0.4.0", "bundle_id": "b1", "family": "red_blue_vault", "decks": [all_built[6], all_built[7]]}
+    bundle_cov["manifest_sha256"] = dt_mod.compute_deck_manifest_sha256(bundle_cov)
+    bundle_p = temp_root / "bundle_cov.json"
+    bundle_p.write_text(json.dumps(bundle_cov), encoding="utf-8")
+
+    # Exercise evaluate_ticket_close_safety & probe_watcher_daemon_provenance + CLI
+    assert wg.evaluate_ticket_close_safety(title="Task PLN-20261130-001", first_seen_epoch=None, now_epoch=50.0)["ok"] is False
+    assert wg.evaluate_ticket_close_safety(title="Task PLN-20261130-001", current_status="IN_PROGRESS", first_seen_epoch=10.0, now_epoch=50.0, resolution_summary="Done PLN-20261130-001")["ok"] is True
+
+    canon_w = temp_root / "canon_watcher.py"
+    canon_w.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    sym_w = temp_root / "sym_watcher"
+    sym_w.symlink_to(canon_w)
+    wlock_p = temp_root / "w.lock"
+    wstate_p = temp_root / "w_state.json"
+    assert wg.probe_watcher_daemon_provenance(lock_path=wlock_p, state_path=wstate_p, trusted_script_paths=[canon_w], now_ts=100.0)["ok"] is False
+    wstate_p.write_text(json.dumps({"heartbeat_epoch": 95.0, "native_event_cursor_seq": 7}), encoding="utf-8")
+    lfd_c = _os.open(str(wlock_p), _os.O_CREAT | _os.O_RDWR, 0o600)
+    try:
+        _fcntl.flock(lfd_c, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        _os.write(lfd_c, json.dumps({"pid": _os.getpid(), "script_realpath": _os.path.realpath(str(canon_w))}).encode("utf-8"))
+        assert wg.probe_watcher_daemon_provenance(
+            lock_path=wlock_p, state_path=wstate_p, trusted_script_paths=[canon_w], now_ts=100.0,
+            ps_cmdline_resolver=lambda _p: f"python3 {sym_w}",
+        )["ok"] is True
+        assert wg.probe_watcher_daemon_provenance(
+            lock_path=wlock_p, state_path=wstate_p, trusted_script_paths=[canon_w], now_ts=200.0,
+            ps_cmdline_resolver=lambda _p: "python3",
+        )["ok"] is False
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            assert cli.main(["deck-check", "--manifest", str(bundle_p), "--verify-sha256"]) == 0
+            assert cli.main(["pipeline-check", "--stages", "s1,s2", "--from-seat", "s1", "--to-seat", "s2", "--direction", "forward", "--artifact-sha256", sha_c]) == 0
+            assert cli.main(["dispatch", "--root", str(cli_ws), "--from", "lead", "--to", "builder", "--summary", "wake-cov", "--event-id", "evt-wake-cov", "--wake"]) == 0
+            _ = cli.main(["doctor-comms", "--lock-file", str(wlock_p), "--state-file", str(wstate_p), "--trusted-script", str(canon_w)])
+    finally:
+        _fcntl.flock(lfd_c, _fcntl.LOCK_UN)
+        _os.close(lfd_c)
 
     shutil.rmtree(ws, ignore_errors=True)
 

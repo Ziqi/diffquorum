@@ -50,6 +50,7 @@ from diffquorum.governance import (  # noqa: E402
     quorum_verify,
     run_sanitize_lint,
 )
+from diffquorum.deck_topologies import validate_deck_manifest  # noqa: E402
 from diffquorum.plan_lock import build_pre_invocation_pending_banner, close_pending_plan, format_pending_plans_bar, open_pending_plan  # noqa: E402
 from diffquorum.wake_gates import evaluate_six_gates, is_explicit_approval_text, is_silent_sync_message, strip_terminal_escapes  # noqa: E402
 
@@ -79,6 +80,7 @@ def fuzz_one_bytes(data: bytes) -> None:
     if isinstance(snap, dict):
         try:
             _ = evaluate_six_gates(snap, now_ts=1000.0)
+            _ = validate_deck_manifest(snap, verify_sha256=True, check_filesystem=False)
         except (TypeError, ValueError, KeyError, AttributeError):
             pass
 

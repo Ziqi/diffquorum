@@ -453,6 +453,7 @@ def dispatch_pointer(
     event_id: str = "",
     in_reply_to: str = "",
     strict_envelope: bool = False,
+    wake: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     if not SEAT_NAME_RE.fullmatch(from_seat) or not SEAT_NAME_RE.fullmatch(to_seat):
@@ -504,7 +505,7 @@ def dispatch_pointer(
         )
 
         raw_sum = summary.strip()
-        envelope = {
+        envelope: dict[str, Any] = {
             "id": eid,
             "ts": int(now_ep),
             "from": from_seat,
@@ -515,6 +516,8 @@ def dispatch_pointer(
             "ref": rel_artifact,
             "sum": raw_sum if strict_envelope else raw_sum[:120],
         }
+        if wake:
+            envelope["wake"] = True
         line = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
         if strict_envelope:
             verify_pointer_envelope(line)
@@ -526,6 +529,11 @@ def dispatch_pointer(
                 raise ValueError(f"Pointer envelope exceeds {MAX_ENVELOPE_BYTES}B limit")
 
         append_jsonl_nofollow(base / "inbox" / f"{to_seat}.jsonl", line)
+        if wake:
+            atomic_write_json(
+                base / "inbox" / f"{to_seat}.wake.json",
+                {"to_seat": to_seat, "event_id": eid, "wake_requested": True, "ts": int(now_ep)},
+            )
         state["seen_event_ids"][eid] = now_ep
         hist.append(now_ep)
         if kind == "ACK":
@@ -537,10 +545,10 @@ def dispatch_pointer(
         action="DISPATCH",
         actor=from_seat,
         status="ok",
-        detail={"event_id": eid, "to": to_seat, "kind": kind, "hop": hop},
+        detail={"event_id": eid, "to": to_seat, "kind": kind, "hop": hop, "wake_requested": bool(wake)},
         now_ts=now_ep,
     )
-    return {
+    out_res: dict[str, Any] = {
         "ok": True,
         "action": "DISPATCHED",
         "event_id": eid,
@@ -548,6 +556,9 @@ def dispatch_pointer(
         "ref": rel_artifact,
         "inbox": f"inbox/{to_seat}.jsonl",
     }
+    if wake:
+        out_res["wake_requested"] = True
+    return out_res
 
 
 def ack_pointer(
