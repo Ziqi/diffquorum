@@ -262,7 +262,8 @@ def open_pending_plan(
     seat: str,
     scope: str,
     title: str,
-    owner_seat: str = "lead",
+    owner_seat: str = "",
+    seat_approval_owners: dict[str, str] | None = None,
     kind: str = "PLAN",
     supersede_ids: list[str] | tuple[str, ...] | None = None,
     governance_seats: tuple[str, ...] = ("lead",),
@@ -271,16 +272,25 @@ def open_pending_plan(
     line_seats: set[str] | frozenset[str] | tuple[str, ...] | list[str] | None = None,
     line_label: str = "",
 ) -> dict[str, Any]:
-    """Opens a `WAITING_APPROVE` plan/decision/circuit-breaker with same-seat coexistence & explicit `--supersede`."""
+    """Opens a `WAITING_APPROVE` plan/decision/circuit-breaker with declarative `seat_approval_owners` & explicit `--supersede`."""
     p_file = _normalize_plans_path_nofollow(plans_path)
     norm_scope = normalize_plan_scope(scope)
     norm_kind = normalize_plan_kind(kind)
     eff_report_scope = normalize_report_scope(report_scope, default="fleet")
     clean_seat = str(seat or "").strip()
-    clean_owner = str(owner_seat or "lead").strip() or "lead"
     clean_title = str(title or "").strip()
     if not clean_seat or not clean_title:
         raise ValueError("Both seat and title must be non-empty")
+    raw_owner = str(owner_seat or "").strip()
+    if seat_approval_owners is not None:
+        expected_owner = str(seat_approval_owners.get(clean_seat) or clean_seat).strip()
+        if raw_owner and raw_owner != expected_owner:
+            raise PermissionError(
+                f"Approval sovereignty violation: seat {clean_seat!r} is bound to approval_owner {expected_owner!r} (got {raw_owner!r})"
+            )
+        clean_owner = expected_owner
+    else:
+        clean_owner = raw_owner or "lead"
 
     supersede_req: list[str] = []
     for raw_id in (supersede_ids or ()):

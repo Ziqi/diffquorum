@@ -3507,6 +3507,53 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
                 _fcntl.flock(lfd, _fcntl.LOCK_UN)
                 os.close(lfd)
 
+    def test_38_seat_approval_sovereignty_and_fail_closed_followup_caution(self) -> None:
+        from diffquorum.deck_topologies import build_default_deck_manifest
+        from diffquorum.plan_lock import open_pending_plan
+        from diffquorum.wake_gates import is_explicit_approval_text
+
+        self.assertTrue(
+            is_explicit_approval_text("approve。\n\n而且以后如果我又新开一些项目，到时候别又是这个问题哦。")
+        )
+        self.assertTrue(is_explicit_approval_text("Approve，今后如果再扩容新项目，记得别漏了门禁。"))
+        for must_block in (
+            "approve。别提交。",
+            "approve。别修改配置。",
+            "approve。别关闭服务。",
+            "approve。以后如果报错就停。",
+        ):
+            self.assertFalse(is_explicit_approval_text(must_block), msg=must_block)
+
+        m = build_default_deck_manifest(
+            topology="squad",
+            deck_id="alpha-squad",
+            deck_label="AlphaSquad",
+            lead_seat="alpha-lead",
+            member_seats=["alpha-rag", "alpha-ui"],
+        )
+        self.assertEqual(m["approval_owner"], "alpha-lead")
+
+        owners = {"alpha-lead": "alpha-lead", "alpha-rag": "alpha-lead"}
+        with tempfile.TemporaryDirectory() as td:
+            pfile = pathlib.Path(td) / "pending_plans.json"
+            opened = open_pending_plan(
+                pfile,
+                seat="alpha-rag",
+                scope="idx-v1",
+                title="Index V1",
+                seat_approval_owners=owners,
+            )
+            self.assertEqual(opened["plan"]["owner_seat"], "alpha-lead")
+            with self.assertRaises(PermissionError):
+                open_pending_plan(
+                    pfile,
+                    seat="alpha-rag",
+                    scope="idx-hijack",
+                    title="Hijack",
+                    owner_seat="alpha-rag",
+                    seat_approval_owners=owners,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

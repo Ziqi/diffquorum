@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- **Declarative Seat-Level `approval_owner` & Fail-Closed Future-Caution Approval Parsing (`plan_lock.py`, `deck_topologies.py`, `wake_gates.py`, `docs/PITFALLS_AND_FIXES.md ## 45`)**:
+  - `open_pending_plan(..., seat_approval_owners=...)` resolves per-seat `approval_owner` bindings and rejects conflicting explicit `owner_seat` overrides; `build_default_deck_manifest` stamps `approval_owner` by default.
+  - Hardened `HARD_FOLLOWUP_RESTRICTION_RE` / `FOLLOWUP_RESTRICTION_RE` to remain fail-closed on arbitrary imperative prohibitions (`approve。别提交。`, `approve。以后如果报错就停。`) while accepting standalone sentence-0 approvals followed by future-expansion recurrence reminders.
+
 ## v0.4.0 (2026-12-01)
 
 Declarative multi-agent deck topologies, live wakeup-daemon provenance verification, 3-gate anti-sweep ticket close safety, and vertical vector hygiene release (zero third-party dependencies, Python 3.10+ stdlib only):

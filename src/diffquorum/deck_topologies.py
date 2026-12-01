@@ -59,6 +59,7 @@ ALLOWED_MANIFEST_KEYS: frozenset[str] = frozenset(
         "deck_label",
         "topology",
         "lead_seat",
+        "approval_owner",
         "seats",
         "shared_now_board",
         "lead_business_code_write",
@@ -556,6 +557,7 @@ def build_default_deck_manifest(
         "deck_label": deck_label,
         "topology": topo,
         "lead_seat": lead_seat,
+        "approval_owner": lead_seat,
         "seats": all_seats,
     }
     if workspace_root:
