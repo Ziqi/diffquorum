@@ -61,7 +61,7 @@ EXPLICIT_APPROVAL_SENTENCE_RE = re.compile(
     r"(?:我(?:们)?[\s,，]*)?"
     r"(?:(?:其他|其它|其余|剩下(?:的)?|剩余(?:的)?|余下(?:的)?)[\s,，:：—-]*)?"
     r"(?:(?:一起|一并|一块|全部|全都|全|都)[\s,，:：—-]*)?"
-    r"(?:approve(?:d)?|同意(?:执行|了)?|批准(?:执行|了)?|确认执行|通过|可以)"
+    r"(?:approve(?:d)?|同意(?:执行|了)?|批准(?:执行|了)?|确认执行|通过|可以|开干(?:吧)?)"
     r"(?:[\s,，:：—-]+"
     r"(?:please|go\s+ahead|proceed|(?:请)?(?:按(?:照)?(?:你(?:的)?|上述|上面(?:的)?|这个|该|本)?(?:推荐|建议|方案|计划))?(?:一起|一并)?(?:开始|继续|直接|立即)?执行(?:吧)?|开始(?:执行)?(?:吧)?))?"
     r"|(?:请)?(?:按(?:照)?|照)(?:这个|该|本|上述|上面(?:的)?|你(?:的)?)(?:推荐|建议|方案|计划)?(?:一起|一并)?(?:直接|立即|开始)?执行(?:吧|了)?"
@@ -72,13 +72,13 @@ EXPLICIT_APPROVAL_SENTENCE_RE = re.compile(
 TRAILING_REST_APPROVAL_SPLIT_RE = re.compile(
     r"^(.+?)[\s,，]+((?:其他|其它|其余|剩下(?:的)?|剩余(?:的)?|余下(?:的)?)[\s,，:：—-]*"
     r"(?:(?:一起|一并|一块|全部|全都|全|都)[\s,，:：—-]*)?"
-    r"(?:approve(?:d)?|同意(?:执行|了)?|批准(?:执行|了)?|确认执行|通过|可以)"
+    r"(?:approve(?:d)?|同意(?:执行|了)?|批准(?:执行|了)?|确认执行|通过|可以|开干(?:吧)?)"
     r"(?:[\s,，:：—-]+(?:please|go\s+ahead|proceed|(?:请)?(?:直接|立即|开始|继续)?执行(?:吧)?))?[~～]*)$",
     re.IGNORECASE,
 )
 REMAINDER_APPROVAL_PREFIX_RE = re.compile(r"^(?:其他|其它|其余|剩下(?:的)?|剩余(?:的)?|余下(?:的)?)")
 LEADING_STANDALONE_APPROVAL_SPLIT_RE = re.compile(
-    r"^(approve(?:d)?|批准(?:执行)?|同意(?:执行)?|审批通过|审核通过|确认执行)"
+    r"^(approve(?:d)?|批准(?:执行)?|同意(?:执行)?|审批通过|审核通过|确认执行|开干(?:吧)?)"
     r"\s*[，,。\.；;！!：:\n]\s*(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
@@ -1276,4 +1276,93 @@ def probe_watcher_daemon_provenance(
         "native_event_cursor_online": cursor_online,
         "native_event_cursor_seq": cursor_seq,
         "issues": issues,
+    }
+
+
+def scan_subseat_plan_events_cursor(
+    events: list[dict[str, Any]],
+    *,
+    cursor_seq: int,
+    now_ts: float,
+    registered_seats: set[str] | frozenset[str],
+    active_waiting_plan_ids: set[str] | frozenset[str] | None = None,
+    woken_keys: set[str] | frozenset[str] | None = None,
+    injected_keys_by_seat: dict[str, set[str]] | None = None,
+    debounce_sec: float = 1.5,
+    max_age_sec: float = 86400.0,
+) -> dict[str, Any]:
+    """
+    Incremental cursor scanner over `SUBSEAT_PLAN_OPENED` events (`<=5.5s` line-lead auto-wakeup).
+
+    Enforces 3 anti-ping-pong invariants:
+      1. Skips plans no longer in `active_waiting_plan_ids` (`WAITING_APPROVE`);
+      2. Skips plans already recorded in `woken_keys` or `injected_keys_by_seat[owner]` (`subseat_plan:<PLN>:r<N>`);
+      3. Holds back events within `debounce_sec` (`1.5s`) without advancing `new_cursor_seq` past deferred items.
+    """
+    cur = max(0, int(cursor_seq))
+    now_ep = float(now_ts)
+    woken = set(woken_keys or ())
+    inj_map = injected_keys_by_seat or {}
+    ready_by_owner: dict[str, list[tuple[str, float]]] = {}
+    rescan_owners: set[str] = set()
+    auto_settled_keys: list[str] = []
+    new_cursor = cur
+    blocked_cursor = False
+
+    ordered = sorted(
+        (e for e in events if isinstance(e, dict)),
+        key=lambda o: int(o["seq"]) if isinstance(o.get("seq"), int) and not isinstance(o.get("seq"), bool) else 0,
+    )
+    for obj in ordered:
+        raw_seq = obj.get("seq")
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq <= cur:
+            continue
+        seq = raw_seq
+        if obj.get("event") != "SUBSEAT_PLAN_OPENED":
+            if not blocked_cursor:
+                new_cursor = max(new_cursor, seq)
+            continue
+        pid = str(obj.get("plan_id") or "").strip()
+        rcnt = int(obj.get("reopen_count") or 0) if isinstance(obj.get("reopen_count"), int) and not isinstance(obj.get("reopen_count"), bool) else 0
+        dkey = str(obj.get("dedup_key") or "").strip() or (f"{pid}:r{rcnt}" if pid else f"seq:{seq}")
+        if dkey in woken:
+            if not blocked_cursor:
+                new_cursor = max(new_cursor, seq)
+            continue
+        sub_seat = str(obj.get("seat") or "").strip()
+        owner_seat = str(obj.get("owner_seat") or "").strip()
+        raw_ep = obj.get("ts_epoch")
+        ev_ep = float(raw_ep) if isinstance(raw_ep, (int, float)) and not isinstance(raw_ep, bool) and math.isfinite(float(raw_ep)) else 0.0
+        if not pid or not sub_seat or not owner_seat or sub_seat == owner_seat or owner_seat not in registered_seats or ev_ep <= 0.0:
+            if not blocked_cursor:
+                new_cursor = max(new_cursor, seq)
+            continue
+        age = now_ep - ev_ep
+        if age < -300.0 or age > float(max_age_sec):
+            if not blocked_cursor:
+                new_cursor = max(new_cursor, seq)
+            continue
+        if active_waiting_plan_ids is not None and pid not in active_waiting_plan_ids:
+            auto_settled_keys.append(dkey)
+            if not blocked_cursor:
+                new_cursor = max(new_cursor, seq)
+            continue
+        if f"subseat_plan:{pid}:r{rcnt}" in (inj_map.get(owner_seat) or set()):
+            auto_settled_keys.append(dkey)
+            if not blocked_cursor:
+                new_cursor = max(new_cursor, seq)
+            continue
+        if age < float(debounce_sec):
+            rescan_owners.add(owner_seat)
+            blocked_cursor = True
+            continue
+        ready_by_owner.setdefault(owner_seat, []).append((dkey, ev_ep))
+        rescan_owners.add(owner_seat)
+        blocked_cursor = True
+
+    return {
+        "ready_by_owner": ready_by_owner,
+        "rescan_owners": rescan_owners,
+        "auto_settled_keys": auto_settled_keys,
+        "new_cursor_seq": new_cursor,
     }

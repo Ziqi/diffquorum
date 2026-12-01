@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Sub-Seat `SUBSEAT_PLAN_OPENED` `<=5.5s` Line-Lead Auto-Wakeup & Colloquial `Stop` Approval Gate (`plan_lock.py`, `wake_gates.py`, `docs/PITFALLS_AND_FIXES.md ## 46`)**:
+  - Added `scan_subseat_plan_events_cursor` (`1.5s` debounce + 3 anti-ping-pong locks) waking idle `owner_seat` at most once per `(plan_id, reopen_count)` when `seat != owner_seat` opens or reopens a `WAITING_APPROVE` plan.
+  - Expanded `_STOP_WAIT_PLAN_RE` (`evaluate_stop_consistency_gate`) to catch colloquial approval prompts (`请回复「开干」或「同意」`, `我即刻进入 Step 2: EXECUTE`) while excluding completed/pass-through statements, and added `开干` to `is_explicit_approval_text`.
 - **Declarative Seat-Level `approval_owner` & Fail-Closed Future-Caution Approval Parsing (`plan_lock.py`, `deck_topologies.py`, `wake_gates.py`, `docs/PITFALLS_AND_FIXES.md ## 45`)**:
   - `open_pending_plan(..., seat_approval_owners=...)` resolves per-seat `approval_owner` bindings and rejects conflicting explicit `owner_seat` overrides; `build_default_deck_manifest` stamps `approval_owner` by default.
   - Hardened `HARD_FOLLOWUP_RESTRICTION_RE` / `FOLLOWUP_RESTRICTION_RE` to remain fail-closed on arbitrary imperative prohibitions (`approve。别提交。`, `approve。以后如果报错就停。`) while accepting standalone sentence-0 approvals followed by future-expansion recurrence reminders.

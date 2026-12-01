@@ -3554,6 +3554,73 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
                     seat_approval_owners=owners,
                 )
 
+    def test_39_subseat_plan_open_wakeup_and_colloquial_stop_gate(self) -> None:
+        from diffquorum.plan_lock import evaluate_stop_consistency_gate
+        from diffquorum.wake_gates import is_explicit_approval_text, scan_subseat_plan_events_cursor
+
+        # Colloquial Stop wait detection vs past-tense completion
+        r_wait = evaluate_stop_consistency_gate(
+            response_text="方案已整理完毕。请回复「开干」或「同意」，我即刻进入 Step 2: EXECUTE。",
+            own_waiting_count=0,
+            peer_waiting_count=0,
+        )
+        self.assertEqual(r_wait["decision"], "continue")
+        self.assertEqual(r_wait["inferred_kind"], "PLAN")
+
+        r_done = evaluate_stop_consistency_gate(
+            response_text="满足直通条件，已直接进入 Step 2: EXECUTE 并完成交付；主理人已回复同意。",
+            own_waiting_count=0,
+            peer_waiting_count=0,
+        )
+        self.assertEqual(r_done["decision"], "allow")
+
+        self.assertTrue(is_explicit_approval_text("开干"))
+        self.assertTrue(is_explicit_approval_text("开干，顺便跑一下冒烟测试。"))
+        self.assertFalse(is_explicit_approval_text("开干，但先别合入主干。"))
+
+        evs = [
+            {"seq": 1, "event": "OTHER_EVENT"},
+            {"seq": 2, "event": "SUBSEAT_PLAN_OPENED", "plan_id": "PLN-20261201-001", "seat": "alpha-lead", "owner_seat": "alpha-lead", "ts_epoch": 100.0},
+            {"seq": 3, "event": "SUBSEAT_PLAN_OPENED", "plan_id": "PLN-20261201-002", "seat": "alpha-rag", "owner_seat": "alpha-lead", "reopen_count": 0, "dedup_key": "PLN-20261201-002:r0", "ts_epoch": 100.0},
+            {"seq": 4, "event": "SUBSEAT_PLAN_OPENED", "plan_id": "PLN-20261201-003", "seat": "alpha-rag", "owner_seat": "alpha-lead", "reopen_count": 0, "dedup_key": "PLN-20261201-003:r0", "ts_epoch": 100.0},
+            {"seq": 5, "event": "SUBSEAT_PLAN_OPENED", "plan_id": "PLN-20261201-004", "seat": "alpha-rag", "owner_seat": "alpha-lead", "reopen_count": 0, "dedup_key": "PLN-20261201-004:r0", "ts_epoch": 100.0},
+        ]
+        reg = {"alpha-lead", "alpha-rag"}
+        early = scan_subseat_plan_events_cursor(
+            evs,
+            cursor_seq=0,
+            now_ts=100.5,
+            registered_seats=reg,
+            active_waiting_plan_ids={"PLN-20261201-002", "PLN-20261201-004"},
+            injected_keys_by_seat={"alpha-lead": {"subseat_plan:PLN-20261201-004:r0"}},
+        )
+        self.assertEqual(early["ready_by_owner"], {})
+        self.assertIn("alpha-lead", early["rescan_owners"])
+        self.assertEqual(early["new_cursor_seq"], 2)
+
+        ready = scan_subseat_plan_events_cursor(
+            evs,
+            cursor_seq=0,
+            now_ts=103.0,
+            registered_seats=reg,
+            active_waiting_plan_ids={"PLN-20261201-002", "PLN-20261201-004"},
+            injected_keys_by_seat={"alpha-lead": {"subseat_plan:PLN-20261201-004:r0"}},
+        )
+        self.assertEqual(ready["ready_by_owner"]["alpha-lead"], [("PLN-20261201-002:r0", 100.0)])
+        self.assertIn("PLN-20261201-003:r0", ready["auto_settled_keys"])
+        self.assertIn("PLN-20261201-004:r0", ready["auto_settled_keys"])
+
+        after_wake = scan_subseat_plan_events_cursor(
+            evs,
+            cursor_seq=0,
+            now_ts=106.0,
+            registered_seats=reg,
+            active_waiting_plan_ids={"PLN-20261201-002"},
+            woken_keys={"PLN-20261201-002:r0", *ready["auto_settled_keys"]},
+        )
+        self.assertEqual(after_wake["ready_by_owner"], {})
+        self.assertEqual(after_wake["new_cursor_seq"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
