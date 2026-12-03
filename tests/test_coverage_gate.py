@@ -1246,6 +1246,105 @@ def exercise_suite(temp_root: pathlib.Path) -> None:
         _fcntl.flock(lfd_c, _fcntl.LOCK_UN)
         _os.close(lfd_c)
 
+    # Exercise v0.5.0 primitives (host_local_chores, buried-check, extract-error-ids, capability-verify & CJK approval)
+    assert pol.evaluate_host_project_lead_topology(
+        host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"],
+        retired_proxy_seats=["00-old"], host_local_chores_seat="00-edge", host_local_chores_approval_owner="00-edge",
+    )["ok"] is True
+    for bad_kw in (
+        dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"], host_local_chores_seat="00-edge", host_local_chores_approval_owner="hub-00"),
+        dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"], host_local_chores_seat="00-edge", host_local_chores_approval_owner="00-edge", host_local_chores_delegated_projects=["a"]),
+        dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"], host_local_chores_seat="10-a", host_local_chores_approval_owner="10-a"),
+        dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"], active_host_proxy_seat="00-p", host_local_chores_seat="00-p", host_local_chores_approval_owner="00-p"),
+        dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"], retired_proxy_seats=["00-old"], host_local_chores_seat="00-old", host_local_chores_approval_owner="00-old"),
+        dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"], host_local_chores_seat="", host_local_chores_approval_owner="00-edge"),
+    ):
+        assert pol.evaluate_host_project_lead_topology(**bad_kw)["ok"] is False
+
+    assert wg.is_explicit_approval_text("approve 主要是同步字典。") is True
+    assert wg.is_explicit_approval_text("approve 只要是报错就停") is False
+    assert wg.is_explicit_approval_text("approve 吗？") is False
+    assert wg.is_explicit_approval_text("approve 之前先检查一下") is False
+    pane_cov = temp_root / "pane_v050.txt"
+    pane_cov.write_text("NOT_FOUND (code\n404)\nError ID: req-abc-\n9901\n", encoding="utf-8")
+    assert wg.extract_wrapped_error_ids(pane_cov.read_text(encoding="utf-8"), error_code="404")["error_ids"] == ["req-abc-9901"]
+    assert wg.extract_wrapped_error_ids("ok", error_code="")["ok"] is False
+    assert wg.extract_wrapped_error_ids("ok", error_code="xx")["ok"] is False
+
+    now_v5 = 1796250000.0
+    turns_v5 = [
+        {"role": "model", "source": "MODEL", "ts_epoch": now_v5 - 500.0, "has_tool_calls": False, "content": "请先审核上面的计划。回复“Approve”后我再开始执行。PLN-20261203-010"},
+        {"role": "user", "source": "USER_EXPLICIT", "ts_epoch": now_v5 - 200.0, "content": "[BUS-WAKE]"},
+    ]
+    assert wg.scan_buried_approvals(seat_id="v09", turns=turns_v5, excluded_seats={"v09"}, now_ts=now_v5)["buried"] is False
+    assert wg.scan_buried_approvals(seat_id="v09", turns="bad", now_ts=now_v5)["ok"] is False  # type: ignore[arg-type]
+    assert wg.scan_buried_approvals(seat_id="w1", turns=turns_v5, max_age_sec=-1.0, now_ts=now_v5)["ok"] is False
+    assert wg.scan_buried_approvals(seat_id="w1", turns=turns_v5, now_ts=now_v5)["buried"] is True
+    assert wg.scan_buried_approvals(seat_id="w1", turns=turns_v5, active_plans=[{"plan_id": "PLN-20261203-010", "seat": "w1", "status": "WAITING_APPROVE"}], now_ts=now_v5)["buried"] is False
+    assert wg.scan_buried_approvals(seat_id="w1", turns=turns_v5, closed_plans=[{"plan_id": "PLN-20261203-010", "seat": "w1", "resolved_ts_epoch": now_v5 - 50.0}], now_ts=now_v5)["buried"] is False
+    assert wg.scan_buried_approvals(seat_id="w1", turns=turns_v5 + [{"role": "user", "source": "USER_EXPLICIT", "ts_epoch": now_v5 - 10.0, "content": "稍等"}], now_ts=now_v5)["buried"] is False
+    assert wg.scan_buried_approvals(seat_id="w1", turns=turns_v5 + [{"role": "model", "source": "MODEL", "ts_epoch": now_v5 - 10.0, "has_tool_calls": True, "content": "Step 3: VERIFY"}], now_ts=now_v5)["buried"] is False
+    assert wg.scan_buried_approvals(seat_id="w1", turns=turns_v5 + [{"role": "model", "source": "MODEL", "ts_epoch": now_v5 - 10.0, "has_tool_calls": False, "content": "Step 3: VERIFY"}], now_ts=now_v5)["buried"] is False
+    assert wg.scan_buried_approvals(seat_id="w1", turns=[{"role": "model", "source": "MODEL", "ts_epoch": now_v5 - 50.0, "content": "请先审核上面的计划。"}], now_ts=now_v5)["reason"] == "not_buried_still_top"
+    assert wg.scan_buried_approvals(seat_id="w1", turns=[{"role": "model", "source": "MODEL", "ts_epoch": "bad", "content": "请先审核上面的计划。"}, {"role": "system", "source": "SYSTEM_SDK", "content": "wake"}], now_ts=now_v5)["reason"] == "missing_or_invalid_ask_ts"
+    assert wg.scan_buried_approvals(seat_id="w1", turns=[{"role": "model", "source": "MODEL", "ts_epoch": 10**400, "content": "请先审核上面的计划。"}, {"role": "system", "source": "SYSTEM_SDK", "content": "wake"}], now_ts=now_v5)["reason"] == "missing_or_invalid_ask_ts"
+    assert wg.scan_buried_approvals(seat_id="w1", turns=[{"role": "model", "source": "MODEL", "ts_epoch": now_v5 - 999999.0, "content": "请先审核上面的计划。"}, {"role": "system", "source": "SYSTEM_SDK", "content": "wake"}], now_ts=now_v5)["reason"] == "outside_time_window"
+    assert wg.scan_buried_approvals(seat_id="w1", turns=[{"role": "model", "source": "MODEL", "ts_epoch": now_v5 - 50.0, "content": "普通消息"}], now_ts=now_v5)["reason"] == "no_untracked_approval_prompt"
+
+    minted_v5 = ops.mint_fragment_capability_link(
+        base_url="https://relay.example.invalid/cap",
+        payload={"jti": "cov-jti", "seat": "w1", "kind": "PLAN", "exp": int(now_v5 + 600)},
+        master_key="mk", link_secret="lk",
+    )
+    mac_v5 = ops.compute_fragment_client_mac(link_secret="lk", user_factor="123456", jti="cov-jti", action="approve", ts=int(now_v5))
+    assert ops.verify_fragment_capability_submission(
+        p_b64=minted_v5["p_b64"], sig=minted_v5["sig"], action="approve", ts=int(now_v5),
+        client_mac=mac_v5, master_key="mk", link_secret="lk", user_factor="123456", now_ts=now_v5,
+    )["ok"] is True
+    for bad_call in (
+        dict(p_b64="", sig="s", action="approve", ts=int(now_v5), client_mac="m", master_key="mk", link_secret="lk", user_factor="1", now_ts=now_v5),
+        dict(p_b64="非ASCII", sig="s", action="approve", ts=int(now_v5), client_mac="m", master_key="mk", link_secret="lk", user_factor="1", now_ts=now_v5),
+        dict(p_b64=minted_v5["p_b64"], sig="bad", action="approve", ts=int(now_v5), client_mac=mac_v5, master_key="mk", link_secret="lk", user_factor="123456", now_ts=now_v5),
+        dict(p_b64=minted_v5["p_b64"], sig=minted_v5["sig"], action="invalid", ts=int(now_v5 + 9999), client_mac="bad", master_key="mk", link_secret="lk", user_factor="123456", used_jtis={"cov-jti"}, blocked_seats={"w1"}, blocked_kinds={"PLAN"}, now_ts=now_v5),
+        dict(p_b64=minted_v5["p_b64"], sig=minted_v5["sig"], action="approve", ts=float("nan"), client_mac=mac_v5, master_key="mk", link_secret="lk", user_factor="123456", now_ts=now_v5),
+        dict(p_b64=minted_v5["p_b64"], sig=minted_v5["sig"], action="approve", ts=float(int(now_v5)), client_mac=mac_v5, master_key="mk", link_secret="lk", user_factor="123456", max_skew_sec=float("nan"), now_ts=now_v5),
+        dict(p_b64=minted_v5["p_b64"], sig=minted_v5["sig"], action="approve", ts=int(now_v5), client_mac=mac_v5, master_key="mk", link_secret="lk", user_factor="123456", used_jtis="cov-jti", now_ts=now_v5),
+        dict(p_b64=minted_v5["p_b64"], sig=minted_v5["sig"], action="approve", ts=10**400, client_mac=mac_v5, master_key="mk", link_secret="lk", user_factor="123456", now_ts=now_v5),
+        dict(p_b64=minted_v5["p_b64"], sig=minted_v5["sig"], action="approve", ts=int(now_v5), client_mac="00" * 32, master_key="mk", link_secret="lk", user_factor="123456", now_ts=now_v5),
+    ):
+        assert ops.verify_fragment_capability_submission(**bad_call)["ok"] is False
+    try:
+        ops.compute_fragment_client_mac(link_secret="lk", user_factor="1", jti="j", action="approve", ts=True)  # type: ignore[arg-type]
+        assert False
+    except ValueError:
+        pass
+    for bad_mint in (
+        dict(base_url="https://bad url", payload={"jti": "1", "exp": 100}, master_key="mk", link_secret="lk"),
+        dict(base_url="ftp://bad", payload={"jti": "1", "exp": 100}, master_key="mk", link_secret="lk"),
+        dict(base_url="https://ok.invalid?x=1", payload={"jti": "1", "exp": 100}, master_key="mk", link_secret="lk"),
+        dict(base_url="https://ok.invalid", payload={"jti": "1", "exp": 100}, master_key="", link_secret="lk"),
+        dict(base_url="https://ok.invalid", payload={"exp": 100}, master_key="mk", link_secret="lk"),
+        dict(base_url="https://ok.invalid", payload={"jti": "1", "exp": True}, master_key="mk", link_secret="lk"),
+    ):
+        try:
+            ops.mint_fragment_capability_link(**bad_mint)
+            assert False, bad_mint
+        except ValueError:
+            pass
+
+    buried_p = temp_root / "buried_v050.json"
+    buried_p.write_text(json.dumps({"seat_id": "w1", "turns": turns_v5, "now_ts": now_v5}), encoding="utf-8")
+    cap_p = temp_root / "cap_v050.json"
+    cap_p.write_text(json.dumps({
+        "p_b64": minted_v5["p_b64"], "sig": minted_v5["sig"], "action": "approve",
+        "ts": int(now_v5), "client_mac": mac_v5, "master_key": "mk", "link_secret": "lk",
+        "user_factor": "123456", "now_ts": now_v5,
+    }), encoding="utf-8")
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        assert cli.main(["buried-check", "--packet", str(buried_p)]) == 0
+        assert cli.main(["extract-error-ids", "--file", str(pane_cov), "--code", "404"]) == 0
+        assert cli.main(["capability-verify", "--packet", str(cap_p)]) == 0
+
     shutil.rmtree(ws, ignore_errors=True)
 
 

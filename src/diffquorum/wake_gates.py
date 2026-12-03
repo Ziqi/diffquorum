@@ -79,8 +79,12 @@ TRAILING_REST_APPROVAL_SPLIT_RE = re.compile(
 REMAINDER_APPROVAL_PREFIX_RE = re.compile(r"^(?:其他|其它|其余|剩下(?:的)?|剩余(?:的)?|余下(?:的)?)")
 LEADING_STANDALONE_APPROVAL_SPLIT_RE = re.compile(
     r"^(approve(?:d)?|批准(?:执行)?|同意(?:执行)?|审批通过|审核通过|确认执行|开干(?:吧)?)"
-    r"\s*[，,。\.；;！!：:\n]\s*(.+)$",
+    r"(?:(?P<punct>\s*[，,。\.；;！!：:\n]\s*)|(?P<space>[ \t\u3000]+)(?=[\u4e00-\u9fff]))(.+)$",
     re.IGNORECASE | re.DOTALL,
+)
+_SPACE_SPLIT_NON_APPROVAL_PREFIX_RE = re.compile(
+    r"^(?:吗|呢|吧|了吗|的话|之前|前|是不是|是否|会不会|能不能|可不可以|还是|或者|再说|先别|再议)",
+    re.IGNORECASE,
 )
 SPLIT_PREFIX_NEGATION_RE = re.compile(
     r"(?:不(?!错)|别|勿|未(?:通过|批准|确认|同意|就绪|完成)|没(?:通过|批准|确认|同意|完)|"
@@ -97,8 +101,8 @@ HARD_FOLLOWUP_RESTRICTION_RE = re.compile(
     r"|不(?:同意|批准|准|予批准|(?:要|用|必|需)(?:再)?(?:执行|改|动|做|跑|继续|推进|弄|搞|了))"
     r"|(?<![特区识分告差级类性个甄鉴阔临派])别(?!的|人|处|墅|针|致|扭|名|称|号|(?:漏|忘|忘记)(?:了|掉|记)?|(?:又是|再出现|再发生|再出|再有)(?:这个|这种|这类|同样|类似)?(?:问题|情况|毛病|坑|故障|错误))"
     r"|勿|免了|暂不|先不|暂缓|等等|等一下|慢着|算了|就停|先停|除非|除了"
-    r"|(?:(?<!以后)(?<!今后)(?<!将来)(?<!后续)(?<!下次)(?<!日后)(?<!往后)(?:如果|假如|要是)|(?:如果|假如|要是)(?![^。.!！?？;；\n]{0,24}(?:新开|新增|新建|扩容|扩席|加席|开新|再开|新项目|新席位)))"
-    r"|要不|只改|只做|只批|只允许|只执行|仅批|仅限|仅做|先改|先做|改成|换成|跳过|拒绝|驳回|(?:还要|要不要)(?:再)?(?:改|做|动|跑|执行)[^。.!！;；\n]*[?？])",
+    r"|(?:(?<!以后)(?<!今后)(?<!将来)(?<!后续)(?<!下次)(?<!日后)(?<!往后)(?:如果|假如|(?<![主重必次纲纪摘])要是)|(?:如果|假如|(?<![主重必次纲纪摘])要是)(?![^。.!！?？;；\n]{0,24}(?:新开|新增|新建|扩容|扩席|加席|开新|再开|新项目|新席位)))"
+    r"|要不|只要|只选|只用|只留|只改|只做|只批|只允许|只执行|仅批|仅限|仅做|先改|先做|改成|换成|跳过|拒绝|驳回|(?:还要|要不要)(?:再)?(?:改|做|动|跑|执行)[^。.!！;；\n]*[?？])",
     re.IGNORECASE,
 )
 BARE_CONTRAST_RE = re.compile(r"(?:\b(?:but|however)\b|但是|但|不过)", re.IGNORECASE)
@@ -282,6 +286,7 @@ def is_explicit_approval_text(text: str) -> bool:
     if not raw_sentences:
         return False
     sentences: list[str] = []
+    space_only_split_s0 = False
     for raw_idx, sent in enumerate(raw_sentences):
         if not NEGATED_OR_QUESTION_APPROVAL_RE.search(sent) and EXPLICIT_APPROVAL_SENTENCE_RE.fullmatch(sent):
             sentences.append(sent)
@@ -289,8 +294,13 @@ def is_explicit_approval_text(text: str) -> bool:
         if raw_idx == 0:
             m_lead = LEADING_STANDALONE_APPROVAL_SPLIT_RE.fullmatch(sent)
             if m_lead:
+                tail_s0 = m_lead.group(4).strip()
+                if m_lead.group("space") and not m_lead.group("punct"):
+                    if _SPACE_SPLIT_NON_APPROVAL_PREFIX_RE.match(tail_s0):
+                        return False
+                    space_only_split_s0 = True
                 sentences.append(m_lead.group(1).strip())
-                sentences.append(m_lead.group(2).strip())
+                sentences.append(tail_s0)
                 continue
         m_split = TRAILING_REST_APPROVAL_SPLIT_RE.fullmatch(sent)
         if m_split:
@@ -312,11 +322,15 @@ def is_explicit_approval_text(text: str) -> bool:
     first_idx = approval_indices[0]
     has_remainder_app = any(REMAINDER_APPROVAL_PREFIX_RE.match(sentences[i]) for i in approval_indices)
     app_set = set(approval_indices)
-    standalone_s0 = first_idx == 0 and bool(
-        re.fullmatch(
-            r"(?:approve(?:d)?|批准(?:执行)?|同意(?:执行)?|审批通过|审核通过|确认执行)",
-            sentences[0],
-            re.IGNORECASE,
+    standalone_s0 = (
+        first_idx == 0
+        and not space_only_split_s0
+        and bool(
+            re.fullmatch(
+                r"(?:approve(?:d)?|批准(?:执行)?|同意(?:执行)?|审批通过|审核通过|确认执行)",
+                sentences[0],
+                re.IGNORECASE,
+            )
         )
     )
     for idx, sent in enumerate(sentences):
@@ -1366,3 +1380,175 @@ def scan_subseat_plan_events_cursor(
         "auto_settled_keys": auto_settled_keys,
         "new_cursor_seq": new_cursor,
     }
+
+
+_SYNTHETIC_WAKE_TURN_RE = re.compile(
+    r"^(?:<USER_REQUEST>\s*)?(?:\[\s*BUS-WAKE\s*\]|【\s*(?:INFO-SYNC|TERMINAL-ACK|REPORT-NO-REPLY|交卷免回)|\[\s*(?:INFO-SYNC|TERMINAL-ACK|REPORT-NO-REPLY))",
+    re.IGNORECASE,
+)
+_BURIED_EXECUTION_PROGRESS_RE = re.compile(
+    r"(?:已直接进入\s*Step\s*2|(?<!即刻)(?<!立即)(?<!马上)(?<!再)(?<!后)(?<!将)(?<!会)进入\s*Step\s*2\s*:\s*EXECUTE|Step\s*3\s*:\s*VERIFY|execution\s+complete|verified\s+and\s+closed)",
+    re.IGNORECASE,
+)
+_BURIED_WAIT_APPROVAL_RE = re.compile(
+    r"(?:请回复[「“\"']?\s*(?:Approve|批准|同意|开干)|回复[「“\"']?\s*(?:Approve|批准|同意|开干)\s*[」”\"']?后|请先审核上面的计划|待你拍板|等待(?:你|主理人)?(?:审批|拍板|确认)|reply\s+[\"']?approve[\"']?\s+to\s+proceed|waiting\s+for\s+(?:explicit\s+)?approval)",
+    re.IGNORECASE,
+)
+_PLN_ID_MENTION_RE = re.compile(r"\bPLN-\d{8}-\d{3,}\b")
+_WRAPPED_ERROR_ID_RE = re.compile(
+    r"Error\s*ID\s*:\s*([A-Za-z0-9][A-Za-z0-9._-]{3,80})(?:[ \t]*(?=\n[ \t]*([A-Za-z0-9._-]{1,40})[ \t]*(?:\n|$)))?",
+    re.IGNORECASE,
+)
+_FOOTER_NON_ID_TOKENS = frozenset(
+    {
+        "auto", "default", "ask", "safe", "fast", "model", "shortcuts", "tasks",
+        "context", "press", "esc", "working", "thinking", "waiting", "plan", "mode",
+        "gemini", "claude", "opus", "sonnet", "gpt", "grok", "kimi", "error",
+    }
+)
+
+
+def extract_wrapped_error_ids(pane_text: str, *, error_code: str = "404") -> dict[str, Any]:
+    """Extracts transient upstream error banners and stitches soft-wrapped Error IDs from narrow terminal panes."""
+    clean_code = error_code.strip() if isinstance(error_code, str) else ""
+    if not clean_code or not re.fullmatch(r"[0-9]{3}", clean_code):
+        return {"ok": False, "matched": False, "error_code": clean_code, "error_ids": [], "issues": ["invalid_error_code"]}
+    text = strip_terminal_escapes(str(pane_text or ""))
+    banner_re = re.compile(
+        rf"(?:NOT_FOUND\s*\(\s*code|HTTP(?:/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?)\s*[:(\s\n]*{re.escape(clean_code)}\b",
+        re.IGNORECASE,
+    )
+    matched = bool(banner_re.search(text))
+    ids: list[str] = []
+    seen: set[str] = set()
+    if matched:
+        for m in _WRAPPED_ERROR_ID_RE.finditer(text):
+            head = m.group(1).strip()
+            tail = (m.group(2) or "").strip()
+            full_id = head
+            if tail and tail.lower() not in _FOOTER_NON_ID_TOKENS:
+                looks_cont = head.endswith("-") or (
+                    len(head) >= 8 and bool(re.fullmatch(r"[0-9a-fA-F]{2,32}|[0-9]{2,16}|[A-Za-z0-9]+-[A-Za-z0-9-]+", tail))
+                )
+                if looks_cont:
+                    full_id = head + tail
+            if full_id and full_id not in seen:
+                seen.add(full_id)
+                ids.append(full_id)
+    return {"ok": True, "matched": matched, "error_code": clean_code, "error_ids": ids, "issues": []}
+
+
+def _finite_epoch(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        f = float(value)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) and f > 0.0 else None
+
+
+def _is_valid_collection(val: Any) -> bool:
+    return isinstance(val, (list, tuple, set, frozenset))
+
+
+def scan_buried_approvals(
+    *,
+    seat_id: str,
+    turns: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    active_plans: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    closed_plans: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    excluded_seats: set[str] | frozenset[str] | tuple[str, ...] = (),
+    min_intervening_wake_turns: int = 1,
+    max_age_sec: float = 86400.0,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Pure fail-closed time-window scanner detecting tool-less approval prompts buried by intervening synthetic wake turns."""
+    seat = str(seat_id or "").strip()
+    if not (_is_valid_collection(turns) and _is_valid_collection(active_plans) and _is_valid_collection(closed_plans) and _is_valid_collection(excluded_seats)):
+        return {"ok": False, "buried": False, "reason": "invalid_collection_type", "seat_id": seat, "intervening_wake_turns": 0}
+    excl = {str(s).strip().lower() for s in excluded_seats if str(s).strip()}
+    if not seat or seat.lower() in excl:
+        return {"ok": True, "buried": False, "reason": "excluded_or_empty_seat", "seat_id": seat, "intervening_wake_turns": 0}
+    now_ep = time.time() if now_ts is None else _finite_epoch(now_ts)
+    max_age_val = _finite_epoch(max_age_sec)
+    if now_ep is None or max_age_val is None or isinstance(min_intervening_wake_turns, bool) or not isinstance(min_intervening_wake_turns, int) or min_intervening_wake_turns < 1:
+        return {"ok": False, "buried": False, "reason": "invalid_time_window", "seat_id": seat, "intervening_wake_turns": 0}
+    min_wakes = min_intervening_wake_turns
+
+    intervening_wakes = 0
+    for turn in reversed(list(turns)):
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role") or turn.get("type") or "").strip().lower()
+        source = str(turn.get("source") or "").strip().upper()
+        content = str(turn.get("content") or "").strip()
+        has_tools = bool(turn.get("has_tool_calls", False))
+
+        is_user = role in {"user", "user_input"} or source == "USER_EXPLICIT"
+        is_system = role in {"system", "system_message"} or source == "SYSTEM_SDK"
+        is_model = role in {"model", "assistant", "planner_response"} or source == "MODEL"
+
+        if is_system or (is_user and _SYNTHETIC_WAKE_TURN_RE.match(content)):
+            intervening_wakes += 1
+            continue
+        if is_user:
+            if content:
+                return {"ok": True, "buried": False, "reason": "human_replied_after_prompt", "seat_id": seat, "intervening_wake_turns": intervening_wakes}
+            continue
+        if not is_model:
+            continue
+        if has_tools:
+            return {"ok": True, "buried": False, "reason": "execution_progressed", "seat_id": seat, "intervening_wake_turns": intervening_wakes}
+        is_wait_prompt = bool(_BURIED_WAIT_APPROVAL_RE.search(content))
+        if not is_wait_prompt and _BURIED_EXECUTION_PROGRESS_RE.search(content):
+            return {"ok": True, "buried": False, "reason": "execution_progressed", "seat_id": seat, "intervening_wake_turns": intervening_wakes}
+        if not is_wait_prompt:
+            continue
+
+        ask_ts = _finite_epoch(turn.get("ts_epoch"))
+        if ask_ts is None:
+            return {"ok": True, "buried": False, "reason": "missing_or_invalid_ask_ts", "seat_id": seat, "intervening_wake_turns": intervening_wakes}
+        age = now_ep - ask_ts
+        if age < -300.0 or age > max_age_val:
+            return {"ok": True, "buried": False, "reason": "outside_time_window", "seat_id": seat, "ask_ts": ask_ts, "intervening_wake_turns": intervening_wakes}
+        if intervening_wakes < min_wakes:
+            return {"ok": True, "buried": False, "reason": "not_buried_still_top", "seat_id": seat, "ask_ts": ask_ts, "intervening_wake_turns": intervening_wakes}
+
+        mentioned_plns = sorted(set(_PLN_ID_MENTION_RE.findall(content)))
+        mentioned_set = set(mentioned_plns)
+        for p in active_plans:
+            if not isinstance(p, dict):
+                continue
+            p_status = str(p.get("status") or "WAITING_APPROVE").strip().upper()
+            if p_status != "WAITING_APPROVE":
+                continue
+            p_seats = {str(p.get(k) or "").strip() for k in ("seat", "owner_seat", "approval_owner") if str(p.get(k) or "").strip()}
+            p_id = str(p.get("plan_id") or "").strip()
+            if seat in p_seats or (p_id and p_id in mentioned_set):
+                return {"ok": True, "buried": False, "reason": "tracked_by_active_plan", "seat_id": seat, "ask_ts": ask_ts, "intervening_wake_turns": intervening_wakes}
+
+        for p in closed_plans:
+            if not isinstance(p, dict):
+                continue
+            resolved_ts = _finite_epoch(p.get("resolved_ts_epoch"))
+            if resolved_ts is None or resolved_ts < ask_ts:
+                continue
+            p_seats = {str(p.get(k) or "").strip() for k in ("seat", "owner_seat", "approval_owner") if str(p.get(k) or "").strip()}
+            p_id = str(p.get("plan_id") or "").strip()
+            if seat in p_seats or (p_id and p_id in mentioned_set):
+                return {"ok": True, "buried": False, "reason": "resolved_at_or_after_ask", "seat_id": seat, "ask_ts": ask_ts, "intervening_wake_turns": intervening_wakes}
+
+        snippet = re.sub(r"\s+", " ", content).strip()[:200]
+        return {
+            "ok": True,
+            "buried": True,
+            "reason": "buried_untracked_approval",
+            "seat_id": seat,
+            "ask_ts": ask_ts,
+            "intervening_wake_turns": intervening_wakes,
+            "mentioned_plan_ids": mentioned_plns,
+            "snippet": snippet,
+        }
+
+    return {"ok": True, "buried": False, "reason": "no_untracked_approval_prompt", "seat_id": seat, "intervening_wake_turns": intervening_wakes}

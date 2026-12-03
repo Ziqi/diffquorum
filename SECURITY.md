@@ -26,7 +26,7 @@ Full trust-boundary analysis is documented in [SECURITY_ASSURANCE_CASE.md](./SEC
   ```
   ```bash
   openssl pkeyutl -verify -pubin -inkey release_ed25519_pub.pem \
-    -rawin -in diffquorum-v0.4.0.tar.gz -sigfile diffquorum-v0.4.0.tar.gz.sig
+    -rawin -in diffquorum-v0.5.0.tar.gz -sigfile diffquorum-v0.5.0.tar.gz.sig
   ```
 - **FSFE `REUSE 3.3` Licensing**: Repository-wide SPDX compliance declared via `REUSE.toml` and `LICENSES/MIT.txt`.
 

@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import ast
+import base64
 import datetime as dt
 import fcntl
 import hashlib
+import hmac
 import json
+import math
 import os
 import pathlib
 import re
@@ -18,6 +21,7 @@ import tempfile
 import time
 import unicodedata
 from typing import Any
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from .blackboard import atomic_write_json, atomic_write_text, read_json_nofollow, utc_iso
 from .wake_gates import classify_seat_state
@@ -727,3 +731,179 @@ def evaluate_two_cap_alert_latch(
         "notify_keys": to_notify,
         "counts": next_counts,
     }
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    s = str(encoded or "").strip()
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode((s + pad).encode("ascii"))
+
+
+def _safe_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        f = float(value)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _is_str_collection(value: Any) -> bool:
+    return isinstance(value, (list, tuple, set, frozenset))
+
+
+def compute_fragment_client_mac(
+    *,
+    link_secret: str,
+    user_factor: str,
+    jti: str,
+    action: str,
+    ts: int,
+    note: str | None = "",
+) -> str:
+    """Computes deterministic UTF-8 HMAC-SHA256 client MAC bound to `#fragment` secret + out-of-band user factor."""
+    if isinstance(ts, bool) or not isinstance(ts, int):
+        raise ValueError("ts must be an integer Unix timestamp")
+    clean_note = "" if note is None else str(note)
+    derived_key = hashlib.sha256(f"{link_secret}:{user_factor}".encode("utf-8")).digest()
+    msg = f"{jti}|{action}|{ts}|{clean_note}".encode("utf-8")
+    return hmac.new(derived_key, msg, hashlib.sha256).hexdigest()
+
+
+def mint_fragment_capability_link(
+    *,
+    base_url: str,
+    payload: dict[str, Any],
+    master_key: str,
+    link_secret: str,
+) -> dict[str, Any]:
+    """Mints a zero-trust `#fragment` capability URL where `link_secret` stays strictly in `#k=...` (never in GET query/logs)."""
+    raw_url = str(base_url or "").strip()
+    if not raw_url or any(ch.isspace() for ch in raw_url):
+        raise ValueError("base_url must be a clean http/https URL without whitespace")
+    parsed = urlsplit(raw_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError("base_url must be an absolute http/https URL without query, fragment, or embedded credentials")
+    mk = str(master_key or "").strip()
+    lk = str(link_secret or "").strip()
+    if not mk or not lk:
+        raise ValueError("master_key and link_secret must be non-empty")
+    if not isinstance(payload, dict) or not str(payload.get("jti") or "").strip():
+        raise ValueError("payload must be a dict containing a non-empty jti")
+    exp_val = _safe_finite_float(payload.get("exp"))
+    if exp_val is None or exp_val <= 0.0:
+        raise ValueError("payload.exp must be a positive finite timestamp")
+
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    p_b64 = _b64url_encode(canonical)
+    sig = hmac.new(mk.encode("utf-8"), p_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    query = urlencode({"p": p_b64, "sig": sig})
+    fragment = urlencode({"k": lk})
+    url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, fragment))
+    return {"ok": True, "url": url, "p_b64": p_b64, "sig": sig, "fragment_only_secret": True}
+
+
+def verify_fragment_capability_submission(
+    *,
+    p_b64: str,
+    sig: str,
+    action: str,
+    ts: Any,
+    client_mac: str,
+    master_key: str,
+    link_secret: str,
+    user_factor: str,
+    used_jtis: set[str] | frozenset[str] = frozenset(),
+    note: str | None = "",
+    allowed_actions: tuple[str, ...] = ("approve", "reject", "revise"),
+    blocked_seats: set[str] | frozenset[str] = frozenset(),
+    blocked_kinds: set[str] | frozenset[str] = frozenset(("CIRCUIT_BREAKER",)),
+    max_skew_sec: float = 300.0,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Fail-closed triple cryptographic verifier for `#fragment` capability submissions.
+
+    Note: Callers MUST atomically persist and consume the verified `jti` upon `ok == True`
+    to enforce single-use replay protection across processes.
+    """
+    issues: list[str] = []
+    if not (_is_str_collection(used_jtis) and _is_str_collection(allowed_actions) and _is_str_collection(blocked_seats) and _is_str_collection(blocked_kinds)):
+        return {"ok": False, "issues": ["invalid_collection_parameter"]}
+    mk = str(master_key or "").strip()
+    lk = str(link_secret or "").strip()
+    uf = str(user_factor or "").strip()
+    p_str = str(p_b64 or "").strip()
+    sig_str = str(sig or "").strip()
+    mac_str = str(client_mac or "").strip()
+    act = str(action or "").strip().lower()
+    if not (mk and lk and uf and p_str and sig_str and mac_str):
+        return {"ok": False, "issues": ["missing_required_credential_or_field"]}
+
+    try:
+        p_ascii = p_str.encode("ascii")
+    except UnicodeEncodeError:
+        return {"ok": False, "issues": ["non_ascii_payload_encoding"]}
+
+    expected_sig = hmac.new(mk.encode("utf-8"), p_ascii, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_sig.encode("ascii"), sig_str.encode("utf-8")):
+        return {"ok": False, "issues": ["master_sig_mismatch"]}
+
+    try:
+        payload = json.loads(_b64url_decode(p_str).decode("utf-8"))
+    except Exception:
+        return {"ok": False, "issues": ["malformed_payload"]}
+    if not isinstance(payload, dict):
+        return {"ok": False, "issues": ["payload_not_object"]}
+
+    jti = str(payload.get("jti") or "").strip()
+    if not jti:
+        issues.append("missing_jti")
+    elif jti in used_jtis:
+        issues.append(f"jti_replayed:{jti}")
+
+    seat = str(payload.get("seat") or "").strip()
+    kind = str(payload.get("kind") or "").strip().upper()
+    if seat and seat.lower() in {str(s).strip().lower() for s in blocked_seats}:
+        issues.append(f"seat_blocked:{seat}")
+    if kind and kind in {str(k).strip().upper() for k in blocked_kinds}:
+        issues.append(f"kind_blocked:{kind}")
+    if act not in {str(a).strip().lower() for a in allowed_actions}:
+        issues.append(f"action_not_allowed:{act}")
+
+    now_ep = time.time() if now_ts is None else _safe_finite_float(now_ts)
+    ts_int: int | None = None
+    if not isinstance(ts, bool):
+        if isinstance(ts, int):
+            ts_int = ts if _safe_finite_float(ts) is not None else None
+        elif isinstance(ts, float) and math.isfinite(ts) and ts.is_integer():
+            ts_int = int(ts)
+    exp_val = _safe_finite_float(payload.get("exp"))
+    skew_val = _safe_finite_float(max_skew_sec)
+    if skew_val is None or skew_val < 0.0:
+        issues.append("invalid_max_skew_sec")
+    if now_ep is None or now_ep <= 0.0 or ts_int is None or ts_int <= 0 or exp_val is None or exp_val <= 0.0:
+        issues.append("invalid_or_non_finite_timestamp")
+    elif skew_val is not None:
+        if now_ep > exp_val or float(ts_int) > exp_val:
+            issues.append("token_expired")
+        if abs(now_ep - float(ts_int)) > skew_val:
+            issues.append("timestamp_skew_exceeded")
+
+    if not issues and ts_int is not None:
+        expected_mac = compute_fragment_client_mac(
+            link_secret=lk,
+            user_factor=uf,
+            jti=jti,
+            action=act,
+            ts=ts_int,
+            note=note,
+        )
+        if not hmac.compare_digest(expected_mac.encode("ascii"), mac_str.encode("utf-8")):
+            issues.append("client_mac_mismatch")
+
+    return {"ok": len(issues) == 0, "jti": jti, "action": act, "payload": payload if not issues else {}, "issues": issues}

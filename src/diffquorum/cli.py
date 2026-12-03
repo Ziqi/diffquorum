@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 from typing import Any
@@ -45,10 +46,20 @@ from .governance import (
     run_sanitize_lint,
     verify_model_identity,
 )
-from .ops import collect_ast_imports, curate_ledger, list_meetings, record_meeting, render_dual_hud, run_readonly_probe, summarize_qa_directory
+from .ops import (
+    collect_ast_imports,
+    curate_ledger,
+    list_meetings,
+    record_meeting,
+    render_dual_hud,
+    run_readonly_probe,
+    summarize_qa_directory,
+    verify_fragment_capability_submission,
+)
 from .plan_lock import close_pending_plan, list_pending_plans, open_pending_plan, reopen_pending_plan
 from .policy import (
     _read_json_nofollow_bounded,
+    _read_regular_bytes_nofollow_bounded,
     audit_master_dictionary_drift,
     evaluate_blast_radius_route,
     evaluate_discussion_plan,
@@ -68,9 +79,11 @@ from .deck_topologies import (
 )
 from .wake_gates import (
     evaluate_six_gates,
+    extract_wrapped_error_ids,
     is_explicit_approval_text,
     probe_watcher_daemon_provenance,
     revocation_applies_to_scope,
+    scan_buried_approvals,
 )
 
 
@@ -399,6 +412,9 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--direct-lead", action="append", default=[])
     p_tp.add_argument("--retired-proxy-seat", action="append", default=[])
     p_tp.add_argument("--global-hub", action="store_true")
+    p_tp.add_argument("--host-local-chores-seat", default="")
+    p_tp.add_argument("--host-local-chores-owner", default="")
+    p_tp.add_argument("--host-local-chores-delegated", action="append", default=[])
 
     p_ho = sub.add_parser("handoff-check", help="校验五要素切片移交协议包并拦截原始长对话倾倒 (>4KB / >40行)", allow_abbrev=False)
     p_ho.add_argument("--packet", required=True)
@@ -446,6 +462,17 @@ def main(argv: list[str] | None = None) -> int:
     p_dc.add_argument("--state-file", required=True)
     p_dc.add_argument("--trusted-script", action="append", required=True)
     p_dc.add_argument("--max-heartbeat-age", type=float, default=30.0)
+
+    # 17. v0.5.0 Anti-Burial Radar, Narrow-Screen Wrapped Error Extractor & Zero-Trust Fragment Capability Verifier
+    p_bc = sub.add_parser("buried-check", help="扫描是否存有被后续自动唤醒消息淹没的未登记待批提示", allow_abbrev=False)
+    p_bc.add_argument("--packet", required=True)
+
+    p_ee = sub.add_parser("extract-error-ids", help="从窄屏折行终端文本中提取并拼接上游错误码 Error ID", allow_abbrev=False)
+    p_ee.add_argument("--file", dest="pane_file", required=True)
+    p_ee.add_argument("--code", default="404")
+
+    p_cv = sub.add_parser("capability-verify", help="校验零信任 #fragment 能力链接的三重 HMAC 与单次 jti", allow_abbrev=False)
+    p_cv.add_argument("--packet", required=True)
 
     args = parser.parse_args(argv)
     try:
@@ -909,6 +936,9 @@ def main(argv: list[str] | None = None) -> int:
                 direct_project_leads=args.direct_lead,
                 retired_proxy_seats=args.retired_proxy_seat,
                 is_global_hub=args.global_hub,
+                host_local_chores_seat=args.host_local_chores_seat,
+                host_local_chores_approval_owner=args.host_local_chores_owner,
+                host_local_chores_delegated_projects=args.host_local_chores_delegated,
             )
             _out(rep)
             return 0 if rep["ok"] else 2
@@ -965,6 +995,49 @@ def main(argv: list[str] | None = None) -> int:
                 state_path=args.state_file,
                 trusted_script_paths=args.trusted_script,
                 max_heartbeat_age_sec=args.max_heartbeat_age,
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "buried-check":
+            pkt, _sha = _read_json_nofollow_bounded(args.packet)
+            rep = scan_buried_approvals(
+                seat_id=str(pkt.get("seat_id") or ""),
+                turns=pkt.get("turns", []),
+                active_plans=pkt.get("active_plans", []),
+                closed_plans=pkt.get("closed_plans", []),
+                excluded_seats=pkt.get("excluded_seats", []),
+                min_intervening_wake_turns=pkt.get("min_intervening_wake_turns", 1),
+                max_age_sec=pkt.get("max_age_sec", 86400.0),
+                now_ts=pkt.get("now_ts"),
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "extract-error-ids":
+            raw_path = pathlib.Path(os.path.abspath(os.path.expanduser(args.pane_file)))
+            pane_bytes = _read_regular_bytes_nofollow_bounded(raw_path, max_bytes=262144, allow_empty=True)
+            rep = extract_wrapped_error_ids(pane_bytes.decode("utf-8", errors="replace"), error_code=args.code)
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "capability-verify":
+            pkt, _sha = _read_json_nofollow_bounded(args.packet)
+            rep = verify_fragment_capability_submission(
+                p_b64=str(pkt.get("p_b64") or ""),
+                sig=str(pkt.get("sig") or ""),
+                action=str(pkt.get("action") or ""),
+                ts=pkt.get("ts"),
+                client_mac=str(pkt.get("client_mac") or ""),
+                master_key=str(pkt.get("master_key") or ""),
+                link_secret=str(pkt.get("link_secret") or ""),
+                user_factor=str(pkt.get("user_factor") or ""),
+                used_jtis=pkt.get("used_jtis", ()),
+                note=pkt.get("note", ""),
+                blocked_seats=pkt.get("blocked_seats", ()),
+                blocked_kinds=pkt.get("blocked_kinds", ("CIRCUIT_BREAKER",)),
+                max_skew_sec=pkt.get("max_skew_sec", 300.0),
+                now_ts=pkt.get("now_ts"),
             )
             _out(rep)
             return 0 if rep["ok"] else 2

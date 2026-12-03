@@ -126,7 +126,7 @@ def build_spdx_document(repo_root: pathlib.Path, version: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate SPDX-2.3 JSON SBOM for DiffQuorum")
     parser.add_argument("--repo-root", type=pathlib.Path, default=DEFAULT_REPO_ROOT)
-    parser.add_argument("--version", default="v0.4.0")
+    parser.add_argument("--version", default="v0.5.0")
     parser.add_argument("--output", type=pathlib.Path, required=True)
     args = parser.parse_args()
 

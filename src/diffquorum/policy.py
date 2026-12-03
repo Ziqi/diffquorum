@@ -1014,13 +1014,19 @@ def evaluate_host_project_lead_topology(
     direct_project_leads: list[str] | tuple[str, ...] = (),
     retired_proxy_seats: list[str] | tuple[str, ...] = (),
     is_global_hub: bool = False,
+    host_local_chores_seat: str = "",
+    host_local_chores_approval_owner: str = "",
+    host_local_chores_delegated_projects: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Blocks cross-domain intermediary proxy dispatchers on non-hub multi-project hosts."""
+    """Blocks cross-domain intermediary proxy dispatchers on non-hub multi-project hosts while permitting orthogonal `host_local_chores` seats."""
     hid = str(host_id or "").strip().lower()
     projs = [str(p).strip() for p in independent_projects if str(p).strip()]
     leads = [str(s).strip() for s in direct_project_leads if str(s).strip()]
     proxy = str(active_host_proxy_seat or "").strip()
     retired = [str(s).strip() for s in retired_proxy_seats if str(s).strip()]
+    chores = str(host_local_chores_seat or "").strip()
+    chores_owner = str(host_local_chores_approval_owner or "").strip()
+    chores_delegated = [str(p).strip() for p in host_local_chores_delegated_projects if str(p).strip()]
     issues: list[str] = []
 
     if not hid:
@@ -1033,6 +1039,21 @@ def evaluate_host_project_lead_topology(
         if len(set(leads)) != len(leads):
             issues.append("duplicate_direct_project_lead")
 
+    if chores:
+        effective_owner = chores_owner or chores
+        if effective_owner != chores:
+            issues.append(f"host_local_chores_owner_mismatch:{chores}:{effective_owner}")
+        if chores_delegated:
+            issues.append(f"host_local_chores_cross_project_bleed:{chores}:{','.join(chores_delegated)}")
+        if chores in leads:
+            issues.append(f"host_local_chores_overlaps_project_lead:{chores}")
+        if proxy and proxy not in retired and chores == proxy:
+            issues.append(f"host_local_chores_cannot_be_cross_project_proxy:{chores}")
+        if chores in retired:
+            issues.append(f"host_local_chores_reuses_retired_proxy:{chores}")
+    elif chores_owner or chores_delegated:
+        issues.append("host_local_chores_missing_seat")
+
     mode = "direct_project_leads" if (len(projs) >= 2 and not is_global_hub) else ("global_hub" if is_global_hub else "single_project_host")
     return {
         "ok": len(issues) == 0,
@@ -1042,6 +1063,8 @@ def evaluate_host_project_lead_topology(
         "direct_project_leads": leads,
         "active_host_proxy_seat": proxy if proxy not in retired else "",
         "retired_proxy_seats": retired,
+        "host_local_chores_seat": chores,
+        "host_local_chores_scope": "host_local_chores" if chores else "",
         "mode": mode,
         "issues": issues,
     }

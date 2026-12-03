@@ -3621,6 +3621,264 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
         self.assertEqual(after_wake["ready_by_owner"], {})
         self.assertEqual(after_wake["new_cursor_seq"], 5)
 
+    def test_v050_host_local_chores_buried_radar_wrapped_errors_fragment_cap_and_cjk_approval(self) -> None:
+        """v0.5.0 clean-room primitives: host_local_chores topology, anti-burial radar, wrapped error IDs, #fragment capability crypto & CJK approval parsing."""
+        from diffquorum import __version__
+        from diffquorum.ops import (
+            compute_fragment_client_mac,
+            mint_fragment_capability_link,
+            verify_fragment_capability_submission,
+        )
+        from diffquorum.policy import evaluate_host_project_lead_topology
+        from diffquorum.wake_gates import (
+            extract_wrapped_error_ids,
+            is_explicit_approval_text,
+            scan_buried_approvals,
+        )
+
+        self.assertEqual(__version__, "0.5.0")
+
+        # 1) Orthogonal host_local_chores topology validation
+        ok_top = evaluate_host_project_lead_topology(
+            host_id="edge-laptop",
+            independent_projects=["proj-a", "proj-b"],
+            direct_project_leads=["10-a-lead", "20-b-lead"],
+            retired_proxy_seats=["00-edge-dispatcher"],
+            host_local_chores_seat="00-edge",
+            host_local_chores_approval_owner="00-edge",
+        )
+        self.assertTrue(ok_top["ok"], ok_top)
+        self.assertEqual(ok_top["host_local_chores_scope"], "host_local_chores")
+
+        for kwargs, expected_prefix in (
+            (
+                dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"],
+                     host_local_chores_seat="00-edge", host_local_chores_approval_owner="00-edge",
+                     host_local_chores_delegated_projects=["a"]),
+                "host_local_chores_cross_project_bleed",
+            ),
+            (
+                dict(host_id="edge", independent_projects=["a"], direct_project_leads=["10-a"],
+                     host_local_chores_seat="00-edge", host_local_chores_approval_owner="hub-00"),
+                "host_local_chores_owner_mismatch",
+            ),
+            (
+                dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"],
+                     host_local_chores_seat="10-a", host_local_chores_approval_owner="10-a"),
+                "host_local_chores_overlaps_project_lead",
+            ),
+            (
+                dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"],
+                     retired_proxy_seats=["00-edge-dispatcher"],
+                     host_local_chores_seat="00-edge-dispatcher", host_local_chores_approval_owner="00-edge-dispatcher"),
+                "host_local_chores_reuses_retired_proxy",
+            ),
+            (
+                dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"],
+                     active_host_proxy_seat="00-edge-dispatcher",
+                     host_local_chores_seat="00-edge-dispatcher", host_local_chores_approval_owner="00-edge-dispatcher"),
+                "host_local_chores_cannot_be_cross_project_proxy",
+            ),
+            (
+                dict(host_id="edge", independent_projects=["a", "b"], direct_project_leads=["10-a", "20-b"],
+                     host_local_chores_seat="", host_local_chores_approval_owner="00-edge"),
+                "host_local_chores_missing_seat",
+            ),
+        ):
+            bad = evaluate_host_project_lead_topology(**kwargs)
+            self.assertFalse(bad["ok"], bad)
+            self.assertTrue(any(i.startswith(expected_prefix) for i in bad["issues"]), bad)
+
+        # 2) Space-split & CJK compound-noun approval parsing (fail-closed on questions, preconditions & bare 只要)
+        for ok_txt in (
+            "approve 现在同步字典并推进。",
+            "approve 一个小细节 又有一些更新 主要是短命令的称呼。",
+            "approve 重要的是同步字典。",
+            "approve 摘要是v0.5.0。",
+        ):
+            self.assertTrue(is_explicit_approval_text(ok_txt), ok_txt)
+        for bad_txt in (
+            "approve 只要是报错就停",
+            "approve 要是报错就别推",
+            "approve 主要是别执行推送",
+            "approve 吗？",
+            "approve 了吗？",
+            "批准 了吗？",
+            "同意 吗？",
+            "approve 的话会触发上线吗？",
+            "approve 之前先检查一下风险",
+            "approve 只要测试通过再合并",
+            "approve，只要改A文件就行",
+        ):
+            self.assertFalse(is_explicit_approval_text(bad_txt), bad_txt)
+
+        # 3) Narrow-screen ANSI + soft-wrapped error ID extraction (zero footer/prose/adjacent-ID false gluing)
+        wrapped_pane = (
+            "\x1b[31mAPI Error: NOT_FOUND (code\n"
+            "404): Requested entity was not found.\x1b[0m\n"
+            "Error ID: req-abc123-\n"
+            "20989\n"
+            "Error ID: req-split1-\n"
+            "Gemini 4 · /tasks\n"
+            "Error ID: req-split2-\n"
+            "Error ID: req-def456\n"
+            "Error ID: 9988776655\n"
+            "404 Not Found\n"
+            "Error ID: 1122334455\n"
+            "auto\n"
+        )
+        ex = extract_wrapped_error_ids(wrapped_pane, error_code="404")
+        self.assertTrue(ex["ok"] and ex["matched"])
+        self.assertEqual(ex["error_ids"], ["req-abc123-20989", "req-split1-", "req-split2-", "req-def456", "9988776655", "1122334455"])
+        self.assertFalse(extract_wrapped_error_ids("All systems healthy", error_code="404")["matched"])
+        self.assertFalse(extract_wrapped_error_ids(wrapped_pane, error_code="")["ok"])
+        self.assertFalse(extract_wrapped_error_ids(wrapped_pane, error_code="bad")["ok"])
+
+        # 4) Anti-burial missed-approval scanner (vault exclusion, colloquial Step-1 prompt, active owner match, causal resolved_ts >= ask_ts)
+        now_t = 1796250000.0
+        base_turns = [
+            {"role": "model", "source": "MODEL", "ts_epoch": now_t - 600.0, "has_tool_calls": False,
+             "content": "参考旧单 PLN-20261201-001，新方案请先审核上面的计划。回复“Approve”后我再开始执行。"},
+            {"role": "user", "source": "USER_EXPLICIT", "ts_epoch": now_t - 300.0, "content": "[BUS-WAKE]"},
+            {"role": "model", "source": "MODEL", "ts_epoch": now_t - 290.0, "has_tool_calls": False, "content": "已收到通知。"},
+        ]
+        # Colloquial Step-1 prompt mentioning future "我即刻进入 Step 2: EXECUTE" must be detected as buried, NOT execution_progressed
+        colloq_turns = [
+            {"role": "model", "source": "MODEL", "ts_epoch": now_t - 500.0, "has_tool_calls": False,
+             "content": "请回复「开干」或「同意」，我即刻进入 Step 2: EXECUTE。"},
+            {"role": "user", "source": "USER_EXPLICIT", "ts_epoch": now_t - 200.0, "content": "[BUS-WAKE]"},
+        ]
+        self.assertTrue(scan_buried_approvals(seat_id="worker-b", turns=colloq_turns, now_ts=now_t)["buried"])
+        # Human prose merely mentioning "[BUS-WAKE]" mid-sentence is a human reply, not a synthetic wake
+        prose_mention = [
+            {"role": "model", "source": "MODEL", "ts_epoch": now_t - 500.0, "has_tool_calls": False, "content": "请先审核上面的计划。"},
+            {"role": "user", "source": "USER_EXPLICIT", "ts_epoch": now_t - 200.0, "content": "为什么今天一直收到 [BUS-WAKE] 提示？"},
+        ]
+        self.assertEqual(scan_buried_approvals(seat_id="worker-b", turns=prose_mention, now_ts=now_t)["reason"], "human_replied_after_prompt")
+        # Bare string collection parameters & bool max_age_sec fail closed
+        self.assertFalse(scan_buried_approvals(seat_id="vault-09", turns=base_turns, excluded_seats="vault-09", now_ts=now_t)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(scan_buried_approvals(seat_id="worker-a", turns=base_turns, max_age_sec=True, now_ts=now_t)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(scan_buried_approvals(seat_id="worker-a", turns="not-a-list", now_ts=now_t)["ok"])  # type: ignore[arg-type]
+        # Vault / excluded seat skipped at source
+        self.assertFalse(scan_buried_approvals(seat_id="vault-09", turns=base_turns, excluded_seats={"vault-09"}, now_ts=now_t)["buried"])
+        # Old closed plan (resolved before ask_ts) must NOT suppress fresh buried prompt
+        old_closed = [{"plan_id": "PLN-20261201-001", "seat": "worker-a", "resolved_ts_epoch": now_t - 7200.0}]
+        r_buried = scan_buried_approvals(seat_id="worker-a", turns=base_turns, closed_plans=old_closed, now_ts=now_t)
+        self.assertTrue(r_buried["ok"] and r_buried["buried"], r_buried)
+        self.assertEqual(r_buried["intervening_wake_turns"], 1)
+        # Active plan owned via approval_owner suppresses buried duplicate
+        r_active = scan_buried_approvals(
+            seat_id="lead-a",
+            turns=base_turns,
+            active_plans=[{"plan_id": "PLN-20261203-099", "seat": "worker-a", "approval_owner": "lead-a", "status": "WAITING_APPROVE"}],
+            now_ts=now_t,
+        )
+        self.assertFalse(r_active["buried"])
+        self.assertEqual(r_active["reason"], "tracked_by_active_plan")
+        # Closed plan resolved at or after ask_ts suppresses buried prompt
+        fresh_closed = [{"plan_id": "PLN-20261201-001", "seat": "worker-a", "resolved_ts_epoch": now_t - 100.0}]
+        r_resolved = scan_buried_approvals(seat_id="worker-a", turns=base_turns, closed_plans=fresh_closed, now_ts=now_t)
+        self.assertFalse(r_resolved["buried"])
+        self.assertEqual(r_resolved["reason"], "resolved_at_or_after_ask")
+        # Genuine human reply after prompt suppresses
+        turns_replied = base_turns + [{"role": "user", "source": "USER_EXPLICIT", "ts_epoch": now_t - 50.0, "content": "收到先等等"}]
+        self.assertEqual(scan_buried_approvals(seat_id="worker-a", turns=turns_replied, now_ts=now_t)["reason"], "human_replied_after_prompt")
+        # Execution progressed suppresses
+        turns_prog = base_turns + [{"role": "model", "source": "MODEL", "ts_epoch": now_t - 50.0, "has_tool_calls": True, "content": "已直接进入 Step 2: EXECUTE"}]
+        self.assertEqual(scan_buried_approvals(seat_id="worker-a", turns=turns_prog, now_ts=now_t)["reason"], "execution_progressed")
+
+        # 5) Zero-trust #fragment capability link signing & triple verification (incl. URL encoding, NaN/inf skew, non-ASCII, huge ints, float ts, bare strings)
+        master_k = "unit-test-master-hmac-key"
+        link_k = "ephemeral+secret/999=&frag"
+        pin = "246810"
+        payload = {"jti": "jti-001", "seat": "builder", "kind": "PLAN", "exp": int(now_t + 3600)}
+        minted = mint_fragment_capability_link(
+            base_url="https://relay.example.invalid/approve",
+            payload=payload,
+            master_key=master_k,
+            link_secret=link_k,
+        )
+        self.assertTrue(minted["ok"] and minted["fragment_only_secret"])
+        pre_frag, frag = minted["url"].split("#", 1)
+        self.assertNotIn(link_k, pre_frag)
+        self.assertNotIn("ephemeral", pre_frag)
+        self.assertIn("%2B", frag)
+        self.assertIn("%26", frag)
+
+        mac_ok = compute_fragment_client_mac(link_secret=link_k, user_factor=pin, jti="jti-001", action="approve", ts=int(now_t), note="ok")
+        ver_ok = verify_fragment_capability_submission(
+            p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t),
+            client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, note="ok", now_ts=now_t,
+        )
+        self.assertTrue(ver_ok["ok"], ver_ok)
+
+        # Replay, wrong PIN, blocked CIRCUIT_BREAKER, blocked vault seat, NaN/inf skew, non-ASCII, 10**400 int, fractional float ts, bare string sets all fail closed
+        for bad_kw in (
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, used_jtis={"jti-001"}, note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor="000000", note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=float("nan"), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t) + 0.9, client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=10**400, client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, max_skew_sec=float("nan"), note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, max_skew_sec=float("inf"), note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, max_skew_sec=-1.0, note="ok", now_ts=now_t),
+            dict(p_b64="非ASCII负载", sig=minted["sig"], action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig="非ASCII签名", action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t), client_mac="非ASCII校验码", master_key=master_k, link_secret=link_k, user_factor=pin, note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, used_jtis="jti-001", note="ok", now_ts=now_t),
+            dict(p_b64=minted["p_b64"], sig=minted["sig"], action="approve", ts=int(now_t), client_mac=mac_ok, master_key=master_k, link_secret=link_k, user_factor=pin, blocked_seats={"builder"}, note="ok", now_ts=now_t),
+        ):
+            self.assertFalse(verify_fragment_capability_submission(**bad_kw)["ok"], bad_kw)
+
+        cb_minted = mint_fragment_capability_link(
+            base_url="https://relay.example.invalid/approve",
+            payload={"jti": "jti-cb", "seat": "builder", "kind": "CIRCUIT_BREAKER", "exp": int(now_t + 3600)},
+            master_key=master_k, link_secret=link_k,
+        )
+        cb_mac = compute_fragment_client_mac(link_secret=link_k, user_factor=pin, jti="jti-cb", action="approve", ts=int(now_t))
+        self.assertFalse(verify_fragment_capability_submission(
+            p_b64=cb_minted["p_b64"], sig=cb_minted["sig"], action="approve", ts=int(now_t),
+            client_mac=cb_mac, master_key=master_k, link_secret=link_k, user_factor=pin, now_ts=now_t,
+        )["ok"])
+
+        # 6) CLI subcommands for v0.5.0 (including symlink rejection on extract-error-ids & NaN skew rejection on capability-verify)
+        import io
+        from contextlib import redirect_stdout
+        from diffquorum import cli
+
+        with tempfile.TemporaryDirectory(prefix="dq_v050_") as td:
+            root = pathlib.Path(td)
+            pane_f = root / "pane.txt"
+            pane_f.write_text(wrapped_pane, encoding="utf-8")
+            pane_sym = root / "pane_link.txt"
+            pane_sym.symlink_to(pane_f)
+            buried_f = root / "buried.json"
+            buried_f.write_text(json.dumps({"seat_id": "worker-a", "turns": base_turns, "closed_plans": old_closed, "now_ts": now_t}), encoding="utf-8")
+            cap_f = root / "cap.json"
+            cap_f.write_text(json.dumps({
+                "p_b64": minted["p_b64"], "sig": minted["sig"], "action": "approve",
+                "ts": int(now_t), "client_mac": mac_ok, "master_key": master_k,
+                "link_secret": link_k, "user_factor": pin, "note": "ok", "now_ts": now_t,
+            }), encoding="utf-8")
+            cap_nan_f = root / "cap_nan.json"
+            cap_nan_f.write_text(json.dumps({
+                "p_b64": minted["p_b64"], "sig": minted["sig"], "action": "approve",
+                "ts": int(now_t), "client_mac": mac_ok, "master_key": master_k,
+                "link_secret": link_k, "user_factor": pin, "max_skew_sec": "nan", "note": "ok", "now_ts": now_t,
+            }), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main([
+                    "topology-check", "--host", "edge", "--project", "a", "--project", "b",
+                    "--direct-lead", "10-a", "--direct-lead", "20-b",
+                    "--host-local-chores-seat", "00-edge", "--host-local-chores-owner", "00-edge",
+                ]), 0)
+                self.assertEqual(cli.main(["buried-check", "--packet", str(buried_f)]), 0)
+                self.assertEqual(cli.main(["extract-error-ids", "--file", str(pane_f), "--code", "404"]), 0)
+                self.assertEqual(cli.main(["extract-error-ids", "--file", str(pane_sym), "--code", "404"]), 2)
+                self.assertEqual(cli.main(["capability-verify", "--packet", str(cap_f)]), 0)
+                self.assertEqual(cli.main(["capability-verify", "--packet", str(cap_nan_f)]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
