@@ -185,6 +185,15 @@ def run_stdlib_campaign(iterations: int, seed: int) -> int:
                     _ = format_pending_plans_bar(p_fuzz, width=56, redacted_seats={"vault"})
                     assert r_comp["collision"] is True
                     close_pending_plan(p_fuzz, seat="lead", plan_id=r_open["plan"]["plan_id"], status="APPROVED")
+                if i % 5 == 0:
+                    from diffquorum.eval_calibration import rogan_gladen_true_rate
+                    n_f = rng.randint(1, 200)
+                    k_f = rng.randint(0, n_f)
+                    se_f = rng.uniform(0.0, 1.0)
+                    sp_f = rng.uniform(0.0, 1.0)
+                    rg_f = rogan_gladen_true_rate(observed_passes=k_f, total_evaluated=n_f, sensitivity=se_f, specificity=sp_f)
+                    if rg_f["ok"]:
+                        assert 0.0 <= rg_f["ci95_low"] <= rg_f["true_pass_rate_estimate"] <= rg_f["ci95_high"] <= 1.0
 
     assert run_sanitize_lint(REPO_ROOT)["ok"] is True
     print(

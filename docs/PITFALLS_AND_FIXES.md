@@ -435,3 +435,39 @@ Every guardrail in `diffquorum` came from a real failure mode hit while running 
 - **Deterministic Fix**:
   1. **Split `Mosh` Prediction Policy**: Use UDP `Mosh` SSP with `--predict=adaptive` for interactive agent seats, force `--predict=never` for continuously redrawing `*hud*` TUI sessions, set `MOSH_SERVER_NETWORK_TMOUT=86400`, keep `ForwardAgent=no`, and use jittered reconnect backoff (`2..5s`).
   2. **Serial `ControlMaster` Pre-Warming & Responsive `tmux` Sizing**: Configure `ControlMaster auto` (`ControlPersist 30m`, `ServerAliveInterval 10`, `ServerAliveCountMax 2`, `ForwardAgent no`), pre-warm one master connection per remote host serially before tiling multi-window cockpits, and enforce `tmux set-window-option -g window-size latest` across all hosts.
+
+## 51. Cross-Border Short Pending-View SSH Timeouts, Quoted-Parenthesis Over-Blocking & Cross-Host Approval Anchor Drop
+
+- **Symptom**: (1) Polling/pushing federated pending-approval snapshots with hardcoded `ConnectTimeout=2s / timeout=4s` falsely classifies high-latency roaming hosts as offline and skips pushing updated global views; (2) relaying an already-approved `[EXEC-APPROVED]` task across hosts strips its origin-verified approval metadata, forcing duplicate human approval prompts on the target host; (3) tail regexes like `[^;|&<>`$()\r\n]*$` reject benign quoted titles containing parentheses (`--title "Release (v0.6.0)"`).
+- **Root Cause**: Tight LAN timeouts ignore cross-border RTT variance; cross-host SSH bridges treat approval anchors as unstructured prose instead of a verifiable schema; and character-class regexes ignore shell quote boundaries.
+- **Deterministic Fix (`src/diffquorum/eval_calibration.py`, `diffquorum anchor-verify`)**:
+  1. **Cross-Border Timeouts & Fallback Routes**: Use `ConnectTimeout >= 6s / timeout >= 12s`, support ordered fallback/rescue SSH aliases (reusing the working alias for pushback), and expose an edge-initiated `pull` subcommand.
+  2. **Canonical HMAC Cross-Host Approval Anchors (`diffquorum-cross-host-approval/v1`)**: Verify explicit approval locally on the origin host, sign canonical fields with `HMAC-SHA256` (`>=16`-byte key, `hmac.compare_digest`), and verify on the receiving host while safely stripping strictly scoped `[MESH:<host>:<kind>] ` prefixes without opening wildcards.
+  3. **Quote-Aware Shell Guards**: Permit balanced single-quoted (`'[^'\r\n]*'`) and double-quoted (`"[^"`$\\\r\n]*"`) argument tokens containing parentheses while keeping unquoted `()`, `$()`, backticks, and backslash escape smuggling blocked.
+
+## 52. Trainer-Examiner Vault Contamination & Uncalibrated LLM Judge Bias
+
+- **Symptom**: Automated evaluation loops report inflated pass rates when the training/generation workspace shares directories or overlapping item IDs with the holdout benchmark, or when an uncalibrated LLM judge with asymmetric false-positive/false-negative rates (`Se`, `Sp`) grades outputs directly.
+- **Root Cause**: Missing physical containment checks allow symlinked or ancestor-overlapping benchmark mounts; naive `bool("false") -> True` truthiness leaks malformed labels; and raw observed pass rate `q = k / n` equals `theta * Se + (1 - theta) * (1 - Sp)`, not true prevalence `theta`.
+- **Deterministic Fix (`src/diffquorum/eval_calibration.py`, `judge-calibrate`, `rogan-gladen`, `exam-isolation`)**:
+  1. **Physical Vault Isolation (`evaluate_trainer_examiner_isolation`)**: Reject direct symlinks and symmetric `is_relative_to()` overlaps after `os.path.realpath()`, verify zero corpus/exam ID overlap, and require `>= min_judges` distinct blind evaluators.
+  2. **Dual-Class Golden Calibration (`calibrate_judge_binary`)**: Require `>= 30` dual-class golden labels, strict binary parsing, and floor checks on `agreement_rate` and `Youden's J = Se + Sp - 1`.
+  3. **Wilson + Rogan-Gladen De-Biasing (`rogan_gladen_true_rate`)**: Estimate `theta = clip((q + Sp - 1) / (Se + Sp - 1), 0, 1)` and transform the asymptotic 95% Wilson score interval for `q` (treating `Se`/`Sp` as fixed; non-degenerate even at `k = 0` or `k = n`).
+
+## 53. Dual-Hub Secret Sovereignty, Reverse SSH Command Gates & Half-Open L4 Relay FD Exhaustion
+
+- **Symptom**: (1) Unrestricted reverse SSH keys from shared office compute nodes into personal hub machines expose `~/.secrets` and `~/.ssh`; (2) predictable `/tmp/<fixed>` filenames in sync scripts risk symlink clobbering; (3) TCP L4 relays using `10s` upstream connect timeouts and graceful `FIN` teardown stall roaming clients and accumulate half-open sockets under retry storms.
+- **Root Cause**: Broad peer trust on shared machines, missing `mktemp` isolation, and slow failure teardown on high-loss cross-border paths.
+- **Deterministic Fix**:
+  1. Restrict workstation peer keys behind an explicit allowlist `ForceCommand` gate permitting only structured mesh verbs (`ping|ticket|drop|brief`) and read-only status commands while blocking credential paths and `..` traversal.
+  2. Sync hub secrets exclusively between peer-sovereign hubs with `0700/0600`, `--ignore-existing`, and `mktemp` (`trap` cleanup).
+  3. Bound L4 relay upstream connect timeouts to `<= 1.8s`, send immediate TCP `RST` via `SO_LINGER(1, 0)` on failure/rejection, enforce per-port concurrency caps (`64`), and enable `SO_KEEPALIVE`.
+
+## 54. One-Way Vector Push Replica Drift, Stale Pyramid Snapshots & Non-Interactive `ssh` Stdin Hangs
+
+- **Symptom**: (1) Pushing incremental documents to a central embedding host without pulling back a database snapshot leaves edge replicas thousands of chunks behind; (2) flat chunk tables grow while hierarchical summary/KG snapshots stay frozen on an old timestamp; (3) background non-interactive `ssh` proxy calls omitting `-n` / `stdin=DEVNULL` hang reading parent standard input until timeout.
+- **Root Cause**: Asymmetric one-way sync loops, disconnected flat vs. snapshot indexing pipelines, and default SSH stdin inheritance in subprocesses.
+- **Deterministic Fix**:
+  1. Pass `-n` and `stdin=subprocess.DEVNULL` on every non-interactive `ssh` subprocess call.
+  2. Expose a single vector-reusing snapshot rebuild command that folds new flat chunks into hierarchical tables and atomically promotes a new `ACTIVE` snapshot.
+  3. Close the sync loop by pulling WAL-consistent `sqlite3.backup()` snapshots (`PRAGMA quick_check`, anti-shrink floor, `O_NOFOLLOW`, stale `-wal/-shm` cleanup, atomic `os.replace`, `0600`).

@@ -77,6 +77,12 @@ from .deck_topologies import (
     evaluate_pipeline_handoff,
     validate_deck_manifest,
 )
+from .eval_calibration import (
+    calibrate_judge_binary,
+    evaluate_trainer_examiner_isolation,
+    rogan_gladen_true_rate,
+    verify_cross_host_approval_anchor,
+)
 from .wake_gates import (
     evaluate_six_gates,
     extract_wrapped_error_ids,
@@ -473,6 +479,29 @@ def main(argv: list[str] | None = None) -> int:
 
     p_cv = sub.add_parser("capability-verify", help="校验零信任 #fragment 能力链接的三重 HMAC 与单次 jti", allow_abbrev=False)
     p_cv.add_argument("--packet", required=True)
+
+    # 18. v0.6.0 Judge Calibration, Rogan-Gladen Estimator, Trainer-Examiner Isolation & Cross-Host Approval Anchors
+    p_jc = sub.add_parser("judge-calibrate", help="Calibrate binary automated judge sensitivity/specificity/Youden J/Kappa on golden labels", allow_abbrev=False)
+    p_jc.add_argument("--packet", required=True)
+
+    p_rg = sub.add_parser("rogan-gladen", help="Compute Rogan-Gladen de-biased true pass rate with 95%% Wilson CI", allow_abbrev=False)
+    p_rg.add_argument("--observed-passes", type=int, required=True)
+    p_rg.add_argument("--total", type=int, required=True)
+    p_rg.add_argument("--sensitivity", type=float, required=True)
+    p_rg.add_argument("--specificity", type=float, required=True)
+    p_rg.add_argument("--min-youden-j", type=float, default=0.20)
+
+    p_ei = sub.add_parser("exam-isolation", help="Verify physical trainer-examiner vault isolation & ID decontamination", allow_abbrev=False)
+    p_ei.add_argument("--packet", required=True)
+    p_ei.add_argument("--skip-fs", action="store_true", help="Skip directory-existence/inode stat checks (logical path check only)")
+
+    p_av = sub.add_parser(
+        "anchor-verify",
+        help="Verify HMAC-bound cross-host V2.3 approval anchor (packet trust policy must be operator-constructed; prefer --key-file or DIFFQUORUM_ANCHOR_HMAC_KEY)",
+        allow_abbrev=False,
+    )
+    p_av.add_argument("--packet", required=True)
+    p_av.add_argument("--key-file", default="", help="Optional regular O_NOFOLLOW file containing shared HMAC key (0600 recommended; overrides packet key)")
 
     args = parser.parse_args(argv)
     try:
@@ -1039,6 +1068,78 @@ def main(argv: list[str] | None = None) -> int:
                 max_skew_sec=pkt.get("max_skew_sec", 300.0),
                 now_ts=pkt.get("now_ts"),
             )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "judge-calibrate":
+            pkt, _sha = _read_json_nofollow_bounded(args.packet)
+            rep = calibrate_judge_binary(
+                pkt.get("golden_items", []),
+                pkt.get("judge_predictions", {}),
+                min_items=pkt.get("min_items", 30),
+                min_agreement=pkt.get("min_agreement", 0.90),
+                min_youden_j=pkt.get("min_youden_j", 0.80),
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "rogan-gladen":
+            rep = rogan_gladen_true_rate(
+                observed_passes=args.observed_passes,
+                total_evaluated=args.total,
+                sensitivity=args.sensitivity,
+                specificity=args.specificity,
+                min_youden_j=args.min_youden_j,
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "exam-isolation":
+            pkt, _sha = _read_json_nofollow_bounded(args.packet)
+            rep = evaluate_trainer_examiner_isolation(
+                trainer_workspace=pkt.get("trainer_workspace", ""),
+                exam_vault_path=pkt.get("exam_vault_path", ""),
+                trainer_extra_dirs=pkt.get("trainer_extra_dirs", ()),
+                exam_item_ids=pkt.get("exam_item_ids", ()),
+                trainer_corpus_ids=pkt.get("trainer_corpus_ids", ()),
+                judge_ids=pkt.get("judge_ids", ()),
+                min_judges=pkt.get("min_judges", 2),
+                check_filesystem=False if args.skip_fs else pkt.get("check_filesystem", True),
+            )
+            _out(rep)
+            return 0 if rep["ok"] else 2
+
+        if args.cmd == "anchor-verify":
+            pkt, _sha = _read_json_nofollow_bounded(args.packet)
+            eff_key = pkt.get("shared_hmac_key")
+            key_source = "packet" if eff_key else "none"
+            if args.key_file:
+                raw_kp = pathlib.Path(os.path.expanduser(args.key_file))
+                if raw_kp.is_symlink():
+                    raise ValueError(f"Refusing symlinked --key-file: {raw_kp}")
+                eff_key = _read_regular_bytes_nofollow_bounded(raw_kp, max_bytes=4096, allow_empty=False)
+                key_source = "key_file"
+            elif os.environ.get("DIFFQUORUM_ANCHOR_HMAC_KEY"):
+                eff_key = os.environ["DIFFQUORUM_ANCHOR_HMAC_KEY"]
+                key_source = "env"
+            rep = verify_cross_host_approval_anchor(
+                pkt.get("anchor", {}),
+                local_host=str(pkt.get("local_host") or ""),
+                ticket_from=str(pkt.get("ticket_from") or ""),
+                ticket_to=str(pkt.get("ticket_to") or ""),
+                title=str(pkt.get("title") or ""),
+                trusted_hosts=pkt.get("trusted_hosts", ()),
+                trusted_coordinators=pkt.get("trusted_coordinators", ()),
+                trusted_relay_senders=pkt.get("trusted_relay_senders", ()),
+                shared_hmac_key=eff_key,
+                require_hmac=pkt.get("require_hmac", True),
+                mode=str(pkt.get("mode") or "dispatch"),
+                ticket_created_at=str(pkt.get("ticket_created_at") or ""),
+                now_ts=pkt.get("now_ts"),
+                ttl_sec=pkt.get("ttl_sec"),
+                max_future_skew_sec=pkt.get("max_future_skew_sec", 60.0),
+            )
+            rep["key_source"] = key_source
             _out(rep)
             return 0 if rep["ok"] else 2
     except Exception as exc:

@@ -4,8 +4,8 @@ title: "DiffQuorum: Multi-Agent Pointer Coordination, Blind Quorum Verifier & 6-
 type: software
 authors:
   - name: "DiffQuorum Contributors"
-version: 0.5.0
-date-released: "2026-12-03"
+version: 0.6.0
+date-released: "2026-12-07"
 license: MIT
 repository-code: "https://github.com/Ziqi/diffquorum"
 url: "https://github.com/Ziqi/diffquorum"

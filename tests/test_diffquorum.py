@@ -3636,7 +3636,7 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
             scan_buried_approvals,
         )
 
-        self.assertEqual(__version__, "0.5.0")
+        self.assertIn(__version__, ("0.5.0", "0.6.0"))
 
         # 1) Orthogonal host_local_chores topology validation
         ok_top = evaluate_host_project_lead_topology(
@@ -3878,6 +3878,279 @@ class DiffQuorumCleanRoomTests(unittest.TestCase):
                 self.assertEqual(cli.main(["extract-error-ids", "--file", str(pane_sym), "--code", "404"]), 2)
                 self.assertEqual(cli.main(["capability-verify", "--packet", str(cap_f)]), 0)
                 self.assertEqual(cli.main(["capability-verify", "--packet", str(cap_nan_f)]), 2)
+
+    def test_41_v060_eval_calibration_isolation_and_cross_host_anchors(self) -> None:
+        """v0.6.0: judge calibration, Wilson+Rogan-Gladen estimator, vault isolation & HMAC cross-host approval anchors."""
+        from contextlib import redirect_stdout
+        import hashlib
+        import io
+        import os
+        from diffquorum import __version__
+        import diffquorum.cli as cli
+
+        self.assertEqual(__version__, "0.6.0")
+        from diffquorum.eval_calibration import (
+            CROSS_HOST_APPROVAL_SCHEMA,
+            calibrate_judge_binary,
+            evaluate_trainer_examiner_isolation,
+            mint_cross_host_approval_anchor,
+            rogan_gladen_true_rate,
+            strict_binary_label,
+            verify_cross_host_approval_anchor,
+        )
+
+        # 1) Strict binary parsing (no bool('false') == True bug)
+        self.assertTrue(strict_binary_label(True, "x"))
+        self.assertFalse(strict_binary_label(False, "x"))
+        self.assertTrue(strict_binary_label(1, "x"))
+        self.assertFalse(strict_binary_label(0, "x"))
+        self.assertTrue(strict_binary_label("PASS", "x"))
+        self.assertFalse(strict_binary_label("false", "x"))
+        for bad in (2, -1, "yes", "", None, 1.0):
+            with self.assertRaises(ValueError):
+                strict_binary_label(bad, "x")
+
+        # 2) Binary judge calibration (Se, Sp, Youden's J, Cohen's Kappa)
+        golden = [{"id": f"q{i:02d}", "expected_pass": (i < 15)} for i in range(30)]
+        preds_ok = {f"q{i:02d}": (i < 15) for i in range(30)}
+        preds_ok["q00"] = False  # 1 FN -> Se = 14/15 = 0.9333
+        preds_ok["q29"] = True   # 1 FP -> Sp = 14/15 = 0.9333, J = 0.8667, agr = 28/30 = 0.9333
+        rep_cal = calibrate_judge_binary(golden, preds_ok)
+        self.assertTrue(rep_cal["ok"], rep_cal)
+        self.assertTrue(rep_cal["calibrated"])
+        self.assertEqual((rep_cal["tp"], rep_cal["tn"], rep_cal["fp"], rep_cal["fn"]), (14, 14, 1, 1))
+        self.assertAlmostEqual(rep_cal["youden_j"], 0.8667, places=4)
+        self.assertGreater(rep_cal["cohens_kappa"], 0.85)
+
+        # Fail-closed cases: too small, single class, bad drift, duplicate id, missing pred, NaN floor, bool min_items
+        self.assertFalse(calibrate_judge_binary(golden[:10], preds_ok)["ok"])
+        self.assertFalse(calibrate_judge_binary([{"id": f"p{i}", "expected_pass": True} for i in range(30)], {f"p{i}": True for i in range(30)})["ok"])
+        preds_weak = {f"q{i:02d}": (i % 2 == 0) for i in range(30)}
+        self.assertFalse(calibrate_judge_binary(golden, preds_weak)["ok"])
+        self.assertFalse(calibrate_judge_binary(golden + [golden[0]], preds_ok)["ok"])
+        self.assertFalse(calibrate_judge_binary(golden, {k: v for k, v in preds_ok.items() if k != "q05"})["ok"])
+        self.assertFalse(calibrate_judge_binary(golden, preds_ok, min_items=True)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(calibrate_judge_binary(golden, preds_ok, min_agreement=float("nan"))["ok"])
+
+        # 3) Wilson + Rogan-Gladen true pass rate (including boundary k=0 and k=n)
+        rg = rogan_gladen_true_rate(observed_passes=80, total_evaluated=100, sensitivity=0.95, specificity=0.90)
+        self.assertTrue(rg["ok"], rg)
+        self.assertEqual(rg["ci_method"], "wilson_rogan_gladen")
+        self.assertAlmostEqual(rg["true_pass_rate_estimate"], (0.80 + 0.90 - 1.0) / 0.85, places=4)
+        self.assertLessEqual(rg["ci95_low"], rg["true_pass_rate_estimate"])
+        self.assertGreaterEqual(rg["ci95_high"], rg["true_pass_rate_estimate"])
+        rg0 = rogan_gladen_true_rate(observed_passes=0, total_evaluated=20, sensitivity=0.95, specificity=0.95)
+        self.assertTrue(rg0["ok"] and rg0["clamped"] and rg0["true_pass_rate_estimate"] == 0.0 and rg0["ci95_high"] > 0.0)
+        rg1 = rogan_gladen_true_rate(observed_passes=20, total_evaluated=20, sensitivity=0.95, specificity=0.95)
+        self.assertTrue(rg1["ok"] and rg1["clamped"] and rg1["true_pass_rate_estimate"] == 1.0 and rg1["ci95_low"] < 1.0)
+        self.assertFalse(rogan_gladen_true_rate(observed_passes=10, total_evaluated=20, sensitivity=0.55, specificity=0.55)["ok"])
+        self.assertFalse(rogan_gladen_true_rate(observed_passes=21, total_evaluated=20, sensitivity=0.95, specificity=0.95)["ok"])
+        self.assertFalse(rogan_gladen_true_rate(observed_passes=True, total_evaluated=20, sensitivity=0.95, specificity=0.95)["ok"])  # type: ignore[arg-type]
+        rg_big = rogan_gladen_true_rate(observed_passes=10**400, total_evaluated=10**400, sensitivity=0.95, specificity=0.95)
+        self.assertFalse(rg_big["ok"])
+        self.assertTrue(any("integer_overflow" in x for x in rg_big["issues"]), rg_big)
+        self.assertFalse(rogan_gladen_true_rate(observed_passes=1, total_evaluated=10, sensitivity=10**400, specificity=0.95)["ok"])
+
+        # 4) Trainer-examiner physical vault isolation & ID decontamination
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tr = root / "trainer"
+            ev = root / "vault"
+            ev2 = root / "vault2"
+            tr.mkdir()
+            ev.mkdir()
+            ev2.mkdir()
+            sym = root / "sym_vault"
+            sym.symlink_to(ev)
+            ev_sub = ev / "x"
+            ev_sub.mkdir()
+            tr_link = tr / "link"
+            tr_link.symlink_to(ev_sub)
+
+            iso_ok = evaluate_trainer_examiner_isolation(
+                trainer_workspace=str(tr),
+                exam_vault_path=str(ev),
+                trainer_extra_dirs=[str(ev2)],  # sibling prefix must NOT false-trigger!
+                exam_item_ids=["ex-1", "ex-2"],
+                trainer_corpus_ids=["tr-1", "tr-2"],
+                judge_ids=["Judge-A", "judge-b"],
+                min_judges=2,
+            )
+            self.assertTrue(iso_ok["ok"], iso_ok)
+            self.assertEqual(iso_ok["contamination_count"], 0)
+            # Parent/child overlap, symlink escape, symlink+`..` traversal (no abspath before realpath!), missing dir, case-insensitive APFS alias
+            self.assertFalse(evaluate_trainer_examiner_isolation(trainer_workspace=str(root), exam_vault_path=str(ev), judge_ids=["a", "b"])["ok"])
+            self.assertFalse(evaluate_trainer_examiner_isolation(trainer_workspace=str(tr), exam_vault_path=str(sym), judge_ids=["a", "b"])["ok"])
+            iso_dotdot = evaluate_trainer_examiner_isolation(
+                trainer_workspace=os.path.join(str(tr_link), ".."), exam_vault_path=str(ev), judge_ids=["a", "b"],
+            )
+            self.assertFalse(iso_dotdot["ok"], iso_dotdot)
+            self.assertFalse(evaluate_trainer_examiner_isolation(trainer_workspace=str(root / "missing_tr"), exam_vault_path=str(ev), judge_ids=["a", "b"])["ok"])
+            self.assertTrue(evaluate_trainer_examiner_isolation(trainer_workspace=str(root / "missing_tr"), exam_vault_path=str(root / "missing_ev"), judge_ids=["a", "b"], check_filesystem=False)["ok"])
+            self.assertFalse(evaluate_trainer_examiner_isolation(trainer_workspace=str(tr), exam_vault_path=str(ev), judge_ids=["a", "b"], check_filesystem="no")["ok"])  # type: ignore[arg-type]
+            ev_upper = root / "VAULT"
+            if ev_upper.exists() and os.path.samefile(ev, ev_upper):
+                iso_case = evaluate_trainer_examiner_isolation(trainer_workspace=str(ev_upper), exam_vault_path=str(ev), judge_ids=["a", "b"])
+                self.assertFalse(iso_case["ok"], iso_case)
+                self.assertTrue(any("overlap" in x for x in iso_case["issues"]), iso_case)
+            if sys.platform in ("darwin", "win32"):
+                iso_cf = evaluate_trainer_examiner_isolation(
+                    trainer_workspace=str(root / "NOEXIST_V"), exam_vault_path=str(root / "noexist_v"),
+                    judge_ids=["a", "b"], check_filesystem=False,
+                )
+                self.assertFalse(iso_cf["ok"], iso_cf)
+                self.assertTrue(any("vault_casefold_overlap" in x for x in iso_cf["issues"]), iso_cf)
+            iso_leak = evaluate_trainer_examiner_isolation(
+                trainer_workspace=str(tr), exam_vault_path=str(ev),
+                exam_item_ids=["ex-1", "shared-9"], trainer_corpus_ids=["shared-9"], judge_ids=["a", "b"],
+            )
+            self.assertFalse(iso_leak["ok"])
+            self.assertEqual(iso_leak["contamination_sample"], ["shared-9"])
+            self.assertFalse(evaluate_trainer_examiner_isolation(trainer_workspace=str(tr), exam_vault_path=str(ev), judge_ids=["Judge-A", "judge-a"])["ok"])
+            self.assertFalse(evaluate_trainer_examiner_isolation(trainer_workspace=str(tr), exam_vault_path=str(ev), exam_item_ids="ex-1", judge_ids=["a", "b"])["ok"])
+
+            # 5) Cross-host HMAC approval anchor minting & fail-closed verification
+            secret_k = "0123456789abcdef0123456789abcdef"
+            ts_str = "2026-12-07T10:24:44+08:00"
+            now_ep = 1796610500.0  # ~216s after 2026-12-07T10:24:44+08:00
+            csha = hashlib.sha256(b"approve").hexdigest()
+            minted = mint_cross_host_approval_anchor(
+                origin_host="hub-a",
+                seat="00-coord",
+                conv_id="-".join(("11111111", "0000", "4000", "8000", "000000000001")),
+                step_index=25093,
+                timestamp=ts_str,
+                content_sha256=csha,
+                to_seat="90-worker",
+                title="Release v0.6.0 (full)",
+                shared_hmac_key=secret_k,
+                plan_id="PLN-20261207-004",
+            )
+            self.assertEqual(minted["schema"], CROSS_HOST_APPROVAL_SCHEMA)
+            # Direct title & [MESH:...] bridged title both pass
+            for t_cand in ("Release v0.6.0 (full)", "[MESH:hub-a:EXEC-APPROVED] Release v0.6.0 (full)"):
+                vr = verify_cross_host_approval_anchor(
+                    minted,
+                    local_host="node-b",
+                    ticket_from="mesh-relay",
+                    ticket_to="90-worker",
+                    title=t_cand,
+                    trusted_hosts=["hub-a", "node-b"],
+                    trusted_coordinators=["00-coord"],
+                    trusted_relay_senders=["mesh-relay", "00-coord"],
+                    shared_hmac_key=secret_k,
+                    ticket_created_at="2026-12-07T10:25:00+08:00",
+                    now_ts=now_ep,
+                )
+                self.assertTrue(vr["ok"], (t_cand, vr))
+                self.assertEqual(vr["verified_via"], "cross_host_hmac")
+
+            # Tampered title, same-host spoof, wrong key, expired, future skew, require_hmac default
+            self.assertFalse(verify_cross_host_approval_anchor(minted, local_host="hub-a", ticket_from="mesh-relay", ticket_to="90-worker", title="Release v0.6.0 (full)", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"], trusted_relay_senders=["mesh-relay"], shared_hmac_key=secret_k, now_ts=now_ep)["ok"])
+            self.assertFalse(verify_cross_host_approval_anchor(minted, local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker", title="[EVIL] Release v0.6.0 (full)", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"], trusted_relay_senders=["mesh-relay"], shared_hmac_key=secret_k, now_ts=now_ep)["ok"])
+            self.assertFalse(verify_cross_host_approval_anchor(minted, local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker", title="Release v0.6.0 (full)", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"], trusted_relay_senders=["mesh-relay"], shared_hmac_key="fedcba9876543210fedcba9876543210", now_ts=now_ep)["ok"])
+            self.assertFalse(verify_cross_host_approval_anchor(minted, local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker", title="Release v0.6.0 (full)", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"], trusted_relay_senders=["mesh-relay"], shared_hmac_key=None, now_ts=now_ep)["ok"])
+            self.assertFalse(verify_cross_host_approval_anchor(minted, local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker", title="Release v0.6.0 (full)", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"], trusted_relay_senders=["mesh-relay"], shared_hmac_key=secret_k, now_ts=now_ep + 99999.0)["ok"])
+            self.assertFalse(verify_cross_host_approval_anchor(minted, local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker", title="Release v0.6.0 (full)", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"], trusted_relay_senders=["mesh-relay"], shared_hmac_key=secret_k, require_hmac="false", now_ts=now_ep)["ok"])  # type: ignore[arg-type]
+
+            # Unsigned SSH-transport-only mode works strictly when require_hmac=False and no hmac_sha256 field
+            unsigned = {k: v for k, v in minted.items() if k != "hmac_sha256"}
+            unsigned["verified_via"] = "ssh_mesh_origin_anchor"
+            vr_u = verify_cross_host_approval_anchor(
+                unsigned, local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker",
+                title="Release v0.6.0 (full)", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"],
+                trusted_relay_senders=["mesh-relay"], require_hmac=False, now_ts=now_ep,
+            )
+            self.assertTrue(vr_u["ok"], vr_u)
+            self.assertFalse(verify_cross_host_approval_anchor(
+                minted, local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker",
+                title="Release v0.6.0 (full)", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"],
+                trusted_relay_senders=["mesh-relay"], require_hmac=False, now_ts=now_ep,
+            )["ok"])
+
+            # Arabic-Indic plan_id rejected (ASCII [0-9] only), lone UTF-16 surrogate rejected, sub-second timestamp tamper rejected
+            with self.assertRaises(ValueError):
+                mint_cross_host_approval_anchor(
+                    origin_host="hub-a", seat="00-coord",
+                    conv_id="-".join(("11111111", "0000", "4000", "8000", "000000000001")),
+                    step_index=1, timestamp=ts_str, content_sha256=csha,
+                    to_seat="90-worker", title="T", shared_hmac_key=secret_k,
+                    plan_id="PLN-\u0662\u0660\u0662\u0666\u0661\u0662\u0660\u0667-\u0660\u0660\u0661",
+                )
+            with self.assertRaises(ValueError):
+                mint_cross_host_approval_anchor(
+                    origin_host="hub-a", seat="00-coord",
+                    conv_id="-".join(("11111111", "0000", "4000", "8000", "000000000001")),
+                    step_index=1, timestamp=ts_str, content_sha256=csha,
+                    to_seat="90-worker", title="bad\ud800title", shared_hmac_key=secret_k,
+                )
+            vr_sur = verify_cross_host_approval_anchor(
+                {**minted, "origin_title": "bad\ud800title"},
+                local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker",
+                title="bad\ud800title", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"],
+                trusted_relay_senders=["mesh-relay"], shared_hmac_key=secret_k, now_ts=now_ep,
+            )
+            self.assertFalse(vr_sur["ok"])
+            self.assertTrue(any("invalid_utf8_surrogate" in x for x in vr_sur["issues"]), vr_sur)
+            minted_us = mint_cross_host_approval_anchor(
+                origin_host="hub-a", seat="00-coord",
+                conv_id="-".join(("11111111", "0000", "4000", "8000", "000000000001")),
+                step_index=25093, timestamp="2026-12-07T10:24:44.123456+08:00",
+                content_sha256=csha, to_seat="90-worker", title="Subsec",
+                shared_hmac_key=secret_k,
+            )
+            self.assertTrue(verify_cross_host_approval_anchor(
+                minted_us, local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker",
+                title="Subsec", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"],
+                trusted_relay_senders=["mesh-relay"], shared_hmac_key=secret_k, now_ts=now_ep,
+            )["ok"])
+            self.assertFalse(verify_cross_host_approval_anchor(
+                {**minted_us, "timestamp": "2026-12-07T10:24:44.000000+08:00"},
+                local_host="node-b", ticket_from="mesh-relay", ticket_to="90-worker",
+                title="Subsec", trusted_hosts=["hub-a"], trusted_coordinators=["00-coord"],
+                trusted_relay_senders=["mesh-relay"], shared_hmac_key=secret_k, now_ts=now_ep,
+            )["ok"])
+
+            # 6) CLI subcommands round-trip (including --skip-fs, --key-file, symlinked --key-file rejection)
+            jc_p = root / "jc.json"
+            jc_p.write_text(json.dumps({"golden_items": golden, "judge_predictions": preds_ok}), encoding="utf-8")
+            ei_p = root / "ei.json"
+            ei_p.write_text(json.dumps({"trainer_workspace": str(tr), "exam_vault_path": str(ev), "judge_ids": ["j1", "j2"]}), encoding="utf-8")
+            ei_nf = root / "ei_nf.json"
+            ei_nf.write_text(json.dumps({"trainer_workspace": str(root / "no_tr"), "exam_vault_path": str(root / "no_ev"), "judge_ids": ["j1", "j2"]}), encoding="utf-8")
+            key_f = root / "mesh.key"
+            key_f.write_text(secret_k + "\n", encoding="utf-8")
+            key_sym = root / "mesh_sym.key"
+            key_sym.symlink_to(key_f)
+            av_p = root / "av.json"
+            av_p.write_text(json.dumps({
+                "anchor": minted, "local_host": "node-b", "ticket_from": "mesh-relay",
+                "ticket_to": "90-worker", "title": "[MESH:hub-a:EXEC] Release v0.6.0 (full)",
+                "trusted_hosts": ["hub-a"], "trusted_coordinators": ["00-coord"],
+                "trusted_relay_senders": ["mesh-relay"], "shared_hmac_key": "wrong-packet-key-must-be-overridden", "now_ts": now_ep,
+            }), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(["judge-calibrate", "--packet", str(jc_p)]), 0)
+                self.assertEqual(cli.main(["rogan-gladen", "--observed-passes", "80", "--total", "100", "--sensitivity", "0.95", "--specificity", "0.90"]), 0)
+                self.assertEqual(cli.main(["rogan-gladen", "--observed-passes", "10", "--total", "20", "--sensitivity", "0.55", "--specificity", "0.55"]), 2)
+                self.assertEqual(cli.main(["exam-isolation", "--packet", str(ei_p)]), 0)
+                self.assertEqual(cli.main(["exam-isolation", "--packet", str(ei_nf)]), 2)
+                self.assertEqual(cli.main(["exam-isolation", "--packet", str(ei_nf), "--skip-fs"]), 0)
+                self.assertEqual(cli.main(["anchor-verify", "--packet", str(av_p)]), 2)
+                self.assertEqual(cli.main(["anchor-verify", "--packet", str(av_p), "--key-file", str(key_f)]), 0)
+                self.assertEqual(cli.main(["anchor-verify", "--packet", str(av_p), "--key-file", str(key_sym)]), 2)
+                # Regression: ensure top-level --help & all v0.6.0 subcommand --help never crash on unescaped '%'
+                for help_argv in (
+                    ["--help"],
+                    ["judge-calibrate", "--help"],
+                    ["rogan-gladen", "--help"],
+                    ["exam-isolation", "--help"],
+                    ["anchor-verify", "--help"],
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        cli.main(help_argv)
+                    self.assertEqual(cm.exception.code, 0, help_argv)
 
 
 if __name__ == "__main__":

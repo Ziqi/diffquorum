@@ -33,6 +33,7 @@ TARGET_FILES = (
     (SRC_DIR / "diffquorum" / "plan_lock.py").resolve(),
     (SRC_DIR / "diffquorum" / "policy.py").resolve(),
     (SRC_DIR / "diffquorum" / "deck_topologies.py").resolve(),
+    (SRC_DIR / "diffquorum" / "eval_calibration.py").resolve(),
     (SRC_DIR / "diffquorum" / "cli.py").resolve(),
 )
 
@@ -1344,6 +1345,152 @@ def exercise_suite(temp_root: pathlib.Path) -> None:
         assert cli.main(["buried-check", "--packet", str(buried_p)]) == 0
         assert cli.main(["extract-error-ids", "--file", str(pane_cov), "--code", "404"]) == 0
         assert cli.main(["capability-verify", "--packet", str(cap_p)]) == 0
+
+    # v0.6.0 eval_calibration coverage (judge-calibrate, rogan-gladen, exam-isolation, anchor-verify)
+    import hashlib as _hl
+    import diffquorum.eval_calibration as ec
+
+    assert ec.strict_binary_label(True, "b") is True
+    assert ec.strict_binary_label(0, "b") is False
+    assert ec.strict_binary_label("pass", "b") is True
+    assert ec.strict_binary_label("fail", "b") is False
+    for bad_b in (2, "maybe", None):
+        try:
+            ec.strict_binary_label(bad_b, "b")
+        except ValueError:
+            pass
+    g_cov = [{"id": f"g{i:02d}", "expected_pass": (i < 15)} for i in range(30)]
+    p_cov = {f"g{i:02d}": (i < 15) for i in range(30)}
+    p_cov["g00"] = False
+    p_cov["g29"] = True
+    assert ec.calibrate_judge_binary(g_cov, p_cov)["ok"]
+    assert not ec.calibrate_judge_binary(g_cov, p_cov, min_items=True)["ok"]  # type: ignore[arg-type]
+    assert not ec.calibrate_judge_binary(g_cov, p_cov, min_items=1, min_agreement=0.0, min_youden_j=2.0)["ok"]
+    assert not ec.calibrate_judge_binary("bad", "bad")["ok"]  # type: ignore[arg-type]
+    assert not ec.calibrate_judge_binary(g_cov[:2], p_cov)["ok"]
+    assert not ec.calibrate_judge_binary(["bad"] * 30, p_cov)["ok"]  # type: ignore[list-item]
+    assert not ec.calibrate_judge_binary([{"id": ""}] * 30, p_cov)["ok"]
+    assert not ec.calibrate_judge_binary([g_cov[0]] * 30, p_cov)["ok"]
+    assert not ec.calibrate_judge_binary(g_cov, {})["ok"]
+    assert not ec.calibrate_judge_binary([{"id": f"g{i:02d}"} for i in range(30)], p_cov)["ok"]
+    assert not ec.calibrate_judge_binary([{"id": f"g{i:02d}", "expected_pass": "x"} for i in range(30)], p_cov)["ok"]
+    assert not ec.calibrate_judge_binary([{"id": f"g{i:02d}", "expected_pass": True} for i in range(30)], {f"g{i:02d}": True for i in range(30)})["ok"]
+    assert not ec.calibrate_judge_binary(g_cov, {f"g{i:02d}": (i % 2 == 0) for i in range(30)})["ok"]
+    assert ec.rogan_gladen_true_rate(observed_passes=20, total_evaluated=25, sensitivity=0.95, specificity=0.92)["ok"]
+    assert not ec.rogan_gladen_true_rate(observed_passes=False, total_evaluated=25, sensitivity=0.95, specificity=0.92)["ok"]  # type: ignore[arg-type]
+    assert not ec.rogan_gladen_true_rate(observed_passes=30, total_evaluated=25, sensitivity=1.5, specificity=0.9, min_youden_j=1.5)["ok"]
+    assert not ec.rogan_gladen_true_rate(observed_passes=10, total_evaluated=25, sensitivity=0.5, specificity=0.5)["ok"]
+    assert not ec.rogan_gladen_true_rate(observed_passes=10**400, total_evaluated=10**400, sensitivity=0.95, specificity=0.92)["ok"]
+    assert not ec.rogan_gladen_true_rate(observed_passes=1, total_evaluated=10, sensitivity=10**400, specificity=0.92)["ok"]
+
+    tr_c = temp_root / "tr_c"
+    ev_c = temp_root / "ev_c"
+    ex_c = temp_root / "ex_c"
+    tr_c.mkdir()
+    ev_c.mkdir()
+    ex_c.mkdir()
+    ev_c_sub = ev_c / "sub"
+    ev_c_sub.mkdir()
+    tr_c_lnk = tr_c / "lnk"
+    tr_c_lnk.symlink_to(ev_c_sub)
+    sy_c = temp_root / "sy_c"
+    sy_c.symlink_to(ev_c)
+    assert ec.evaluate_trainer_examiner_isolation(
+        trainer_workspace=str(tr_c), exam_vault_path=str(ev_c), trainer_extra_dirs=[str(ex_c)],
+        exam_item_ids=["e1"], trainer_corpus_ids=["t1"], judge_ids=["a", "b"],
+    )["ok"]
+    assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(tr_c_lnk) + "/..", exam_vault_path=str(ev_c), judge_ids=["a", "b"])["ok"]
+    assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(temp_root / "missing_c"), exam_vault_path=str(ev_c), judge_ids=["a", "b"])["ok"]
+    assert ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(temp_root / "missing_a"), exam_vault_path=str(temp_root / "missing_b"), judge_ids=["a", "b"], check_filesystem=False)["ok"]
+    assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(tr_c), exam_vault_path=str(ev_c), check_filesystem="no")["ok"]  # type: ignore[arg-type]
+    import os as _os
+    if (temp_root / "EV_C").exists() and _os.path.samefile(ev_c, temp_root / "EV_C"):
+        assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(temp_root / "EV_C"), exam_vault_path=str(ev_c), judge_ids=["a", "b"])["ok"]
+    if sys.platform in ("darwin", "win32"):
+        assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(temp_root / "NO_X"), exam_vault_path=str(temp_root / "no_x"), judge_ids=["a", "b"], check_filesystem=False)["ok"]
+    assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(tr_c), exam_vault_path=str(ev_c), min_judges=True)["ok"]  # type: ignore[arg-type]
+    assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace="", exam_vault_path="bad\x00", trainer_extra_dirs="x", exam_item_ids="e", trainer_corpus_ids="t", judge_ids="j", min_judges=0)["ok"]  # type: ignore[arg-type]
+    assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(tr_c), exam_vault_path=str(sy_c), trainer_extra_dirs=[str(sy_c)], exam_item_ids=[""], trainer_corpus_ids=[""], judge_ids=[""])["ok"]
+    assert not ec.evaluate_trainer_examiner_isolation(trainer_workspace=str(temp_root), exam_vault_path=str(ev_c), exam_item_ids=["x"], trainer_corpus_ids=["x"], judge_ids=["a", "A"])["ok"]
+
+    mk_c = b"0123456789abcdef0123456789abcdef"
+    sha_c = _hl.sha256(b"ok").hexdigest()
+    now_c = 1796610500.0
+    m_c = ec.mint_cross_host_approval_anchor(
+        origin_host="hub", seat="00-a", conv_id="-".join(("11111111", "0000", "4000", "8000", "000000000001")),
+        step_index=7, timestamp="2026-12-07T02:24:44Z", content_sha256=sha_c,
+        to_seat="90-b", title="Task (1)", shared_hmac_key=mk_c, plan_id="PLN-20261207-004", relayed_by="00-a",
+    )
+    assert ec.verify_cross_host_approval_anchor(
+        m_c, local_host="node", ticket_from="relay", ticket_to="90-b",
+        title="[MESH:hub:EXEC] Task (1)", trusted_hosts=["hub"], trusted_coordinators=["00-a"],
+        trusted_relay_senders=["relay"], shared_hmac_key=mk_c, ticket_created_at="2026-12-07T02:25:00Z", now_ts=now_c,
+    )["ok"]
+    for bad_mk in (
+        dict(shared_hmac_key=""),
+        dict(shared_hmac_key="short"),
+        dict(shared_hmac_key=123),
+        dict(origin_host="bad host!"),
+        dict(to_seat="00-a"),
+        dict(conv_id="not-uuid"),
+        dict(step_index=-1),
+        dict(content_sha256="zz"),
+        dict(timestamp="2026-12-07T02:24:44"),
+        dict(timestamp=""),
+        dict(title=""),
+        dict(plan_id="BAD"),
+        dict(relayed_by="bad host!"),
+    ):
+        kw = dict(
+            origin_host="hub", seat="00-a", conv_id="-".join(("11111111", "0000", "4000", "8000", "000000000001")),
+            step_index=1, timestamp="2026-12-07T02:24:44+00:00", content_sha256=sha_c,
+            to_seat="90-b", title="T", shared_hmac_key=mk_c,
+        )
+        kw.update(bad_mk)
+        try:
+            ec.mint_cross_host_approval_anchor(**kw)  # type: ignore[arg-type]
+        except ValueError:
+            pass
+    assert not ec.verify_cross_host_approval_anchor("bad", local_host="n", ticket_from="r", ticket_to="b", title="t", trusted_hosts=["h"], trusted_coordinators=["a"], trusted_relay_senders=["r"])["ok"]  # type: ignore[arg-type]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="n", ticket_from="r", ticket_to="b", title="t", trusted_hosts=["h"], trusted_coordinators=["a"], trusted_relay_senders=["r"], now_ts=float("inf"))["ok"]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="n", ticket_from="r", ticket_to="b", title="t", trusted_hosts=["h"], trusted_coordinators=["a"], trusted_relay_senders=["r"], require_hmac="no")["ok"]  # type: ignore[arg-type]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="n", ticket_from="r", ticket_to="b", title="t", trusted_hosts="h", trusted_coordinators=["a"], trusted_relay_senders=["r"])["ok"]  # type: ignore[arg-type]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="n", ticket_from="r", ticket_to="b", title="t", trusted_hosts=["h"], trusted_coordinators=["a"], trusted_relay_senders=["r"], mode="bad")["ok"]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="n", ticket_from="r", ticket_to="b", title="t", trusted_hosts=["h"], trusted_coordinators=["a"], trusted_relay_senders=["r"], ttl_sec=0.0)["ok"]
+    assert not ec.verify_cross_host_approval_anchor({"relayed_by": "bad!"}, local_host="", ticket_from="x", ticket_to="", title="", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], shared_hmac_key=mk_c, now_ts=now_c)["ok"]
+    assert not ec.verify_cross_host_approval_anchor({**m_c, "plan_id": "BAD"}, local_host="node", ticket_from="relay", ticket_to="90-b", title="wrong", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], shared_hmac_key=mk_c, ticket_created_at="2026-12-07T01:00:00Z", now_ts=now_c - 9999.0)["ok"]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="node", ticket_from="relay", ticket_to="90-b", title="Task (1)", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], shared_hmac_key=b"fedcba9876543210fedcba9876543210", now_ts=now_c)["ok"]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="node", ticket_from="relay", ticket_to="90-b", title="Task (1)", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], shared_hmac_key=mk_c, now_ts=now_c + 99999.0)["ok"]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="node", ticket_from="relay", ticket_to="90-b", title="Task (1)", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], require_hmac=True, now_ts=now_c)["ok"]
+    assert not ec.verify_cross_host_approval_anchor(m_c, local_host="node", ticket_from="relay", ticket_to="90-b", title="Task (1)", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], require_hmac=False, now_ts=now_c)["ok"]
+    u_c = {k: v for k, v in m_c.items() if k != "hmac_sha256"}
+    assert not ec.verify_cross_host_approval_anchor({**u_c, "verified_via": "bogus"}, local_host="node", ticket_from="relay", ticket_to="90-b", title="Task (1)", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], require_hmac=False, now_ts=now_c)["ok"]
+    assert ec.verify_cross_host_approval_anchor({**u_c, "verified_via": "ssh_mesh_origin_anchor"}, local_host="node", ticket_from="relay", ticket_to="90-b", title="Task (1)", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], require_hmac=False, now_ts=now_c)["ok"]
+
+    assert not ec.verify_cross_host_approval_anchor({**m_c, "origin_title": "bad\ud800t"}, local_host="node", ticket_from="relay", ticket_to="90-b", title="bad\ud800t", trusted_hosts=["hub"], trusted_coordinators=["00-a"], trusted_relay_senders=["relay"], shared_hmac_key=mk_c, now_ts=now_c)["ok"]
+    kf_cov = temp_root / "mesh_cov.key"
+    kf_cov.write_bytes(mk_c + b"\n")
+    kfs_cov = temp_root / "mesh_cov_sym.key"
+    kfs_cov.symlink_to(kf_cov)
+    jc_cov = temp_root / "jc_v060.json"
+    jc_cov.write_text(json.dumps({"golden_items": g_cov, "judge_predictions": p_cov}), encoding="utf-8")
+    ei_cov = temp_root / "ei_v060.json"
+    ei_cov.write_text(json.dumps({"trainer_workspace": str(tr_c), "exam_vault_path": str(ev_c), "judge_ids": ["a", "b"]}), encoding="utf-8")
+    av_cov = temp_root / "av_v060.json"
+    av_cov.write_text(json.dumps({"anchor": m_c, "local_host": "node", "ticket_from": "relay", "ticket_to": "90-b", "title": "Task (1)", "trusted_hosts": ["hub"], "trusted_coordinators": ["00-a"], "trusted_relay_senders": ["relay"], "shared_hmac_key": mk_c.decode(), "now_ts": now_c}), encoding="utf-8")
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        assert cli.main(["judge-calibrate", "--packet", str(jc_cov)]) == 0
+        assert cli.main(["rogan-gladen", "--observed-passes", "20", "--total", "25", "--sensitivity", "0.95", "--specificity", "0.92"]) == 0
+        assert cli.main(["exam-isolation", "--packet", str(ei_cov)]) == 0
+        assert cli.main(["exam-isolation", "--packet", str(ei_cov), "--skip-fs"]) == 0
+        assert cli.main(["anchor-verify", "--packet", str(av_cov)]) == 0
+        assert cli.main(["anchor-verify", "--packet", str(av_cov), "--key-file", str(kf_cov)]) == 0
+        assert cli.main(["anchor-verify", "--packet", str(av_cov), "--key-file", str(kfs_cov)]) == 2
+        _os.environ["DIFFQUORUM_ANCHOR_HMAC_KEY"] = mk_c.decode()
+        try:
+            assert cli.main(["anchor-verify", "--packet", str(av_cov)]) == 0
+        finally:
+            _os.environ.pop("DIFFQUORUM_ANCHOR_HMAC_KEY", None)
 
     shutil.rmtree(ws, ignore_errors=True)
 
