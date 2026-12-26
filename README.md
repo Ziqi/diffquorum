@@ -8,7 +8,6 @@
 
 Zero-dependency deterministic verification engine for **hash-blinded diff review (`SHA-256`)**, **physically isolated holdout evaluation vaults**, and **Rogan-Gladen statistical evaluator calibration**.
 
-> **Models extract; deterministic code decides.**  
 > Automated reviewers and judges emit candidate verdicts; pure standard-library code verifies cryptographic submission provenance (`SHA-256` / `HMAC-SHA256`), physical inode disjointness between training and holdout sets, and bias-corrected pass rates with 95% Wilson confidence intervals before any artifact is accepted.
 
 ## 30-Second Quickstart
